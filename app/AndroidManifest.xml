@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="pt.painel.ecra" android:versionCode="2" android:versionName="1.1">
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="23" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <application android:label="Painel Ecrã" android:icon="@drawable/icone" android:allowBackup="false">
+        <activity android:name=".Principal" android:label="Painel Ecrã">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <!-- Atividade invisivel: acende o ecra e afasta o ecra de bloqueio (sem codigo/PIN) -->
+        <activity android:name=".Acordar" android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true" android:noHistory="true" android:taskAffinity=""
+            android:launchMode="singleInstance" />
+        <!-- Recebe os avisos do painel (Termux): DESLIGAR / LIGAR / BRILHO (extra int "nivel": 0-100, -1 = automatico) -->
+        <receiver android:name=".Recetor" android:exported="true">
+            <intent-filter>
+                <action android:name="pt.painel.ecra.DESLIGAR" />
+                <action android:name="pt.painel.ecra.LIGAR" />
+                <action android:name="pt.painel.ecra.BRILHO" />
+            </intent-filter>
+        </receiver>
+        <!-- Administrador do dispositivo: so a politica de bloquear o ecra -->
+        <receiver android:name=".Admin" android:permission="android.permission.BIND_DEVICE_ADMIN" android:exported="true">
+            <meta-data android:name="android.app.device_admin" android:resource="@xml/admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
