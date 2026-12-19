@@ -14,7 +14,8 @@ Everything runs **on the phone itself** (Python in Termux). **Nothing is install
 > other Android phones, but the layout may need tweaks and some parts may not work on newer Android versions (see
 > *Limitations*).
 >
-> **The interface is in Portuguese (Portugal).** Menu names below are given in Portuguese, with a translation.
+> **The interface is in Portuguese (Portugal) or English** (Settings → Language). Menu names below are given in
+> Portuguese, with a translation.
 
 ![Main screen](images/main.png)
 
@@ -22,11 +23,15 @@ Everything runs **on the phone itself** (Python in Termux). **Nothing is install
 |---|---|---|
 | ![Computer](images/computer.png) | ![GitHub](images/github.png) | ![Settings](images/settings.png) |
 
+| 7-day forecast | Hourly view |
+|---|---|
+| ![7-day forecast](images/forecast.png) | ![Hourly view](images/hourly.png) |
+
 | Alarms | Alarm ringing |
 |---|---|
 | ![Alarms](images/alarms.png) | ![Alarm ringing](images/alarm-ringing.png) |
 
-*(Screenshots use test data.)* · Current version: **1.1**. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each
+*(Screenshots use test data.)* · Current version: **1.2**. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each
 version.
 
 ---
@@ -38,11 +43,13 @@ version.
   - upcoming events in a compact list ("em 4 h" = in 4 h, "faltam 20 min" = 20 min left);
   - the whole month on the right;
   - tap a day to see that day's events.
-- **Current weather** (Open-Meteo, no sign-up).
+- **Weather** (Open-Meteo, no sign-up): the current weather; tap it for a 7-day forecast, and tap a day to see it hour by
+  hour, with sunrise and sunset, UV index and maximum wind.
 - **Live football**: on match days, the match appears above the agenda with the score, the minute and a **GOLO**
   (goal) alert a few seconds after it happens. By default it follows FC Porto and the Portugal national team.
 - **Computer**: sees over the network whether the PC is on, and has a button to **turn it on remotely** (Wake-on-LAN).
 - **GitHub**: contribution graph, current streak and yearly total. The button shows your profile photo.
+- **Portuguese or English**: choose the interface language in Settings → Dashboard.
 - **Settings in the dashboard itself** (gear icon next to the month name), with no need to open Termux:
   - screen schedules and brightness;
   - weather location and GitHub user;
@@ -56,7 +63,9 @@ version.
   - at night (23:30–07:30) and during the day (08:00–17:00), the screen **turns off** while the PC is off and turns back
     on when you switch the PC on;
   - brightness goes down gradually in the evening;
-  - an alarm turns the screen on even in the middle of the night.
+  - an alarm turns the screen on even in the middle of the night;
+  - **screen protection**: everything shifts by 1 or 2 pixels every few minutes, so nothing stays in exactly the same
+    place for hours (can be turned off in Settings → Screen).
 - **Light on resources**:
   - the page asks for data every 30 s;
   - the server only goes online when needed: calendar every 10 min, weather every 30 min, every 8 s during a match.
@@ -316,7 +325,8 @@ They're all in [`.gitignore`](.gitignore). **Never share `config.json`.**
 
 - **Designed for 720 × 360** (Maze Comet in landscape). It's also tuned for 720 × 290 and works in portrait, but other
   screens may need adjustments.
-- **The interface is in Portuguese** (Portugal).
+- **The interface is in Portuguese** (Portugal) **or English**. Event names come from your calendar as they are, and the
+  weather location is searched by name.
 - **Detecting whether the PC is on** uses the network neighbour table (ARP). Since **Android 10**, apps can no longer read
   it. On those phones the dashboard can't tell whether the PC is on, so the screen follows the schedules only. The Ligar
   button still works.

@@ -3,6 +3,44 @@
 The installed version is shown in the dashboard under **Definições → Painel → Versão instalada** (Settings → Dashboard →
 Installed version).
 
+## 1.2 — 2026-12-19
+
+### New
+- **7-day forecast**: tap the weather next to the date to see the next 7 days in place of the upcoming events (icon,
+  high, low and chance of rain). Tap the weather again, or wait 1 minute, to go back. On match days it shows a compact
+  version below the match. It comes in the same request as the current weather, so it costs nothing extra.
+- **Hourly view**: in the 7-day forecast, tap a day to see it every 3 hours (06h to 21h) with icon, temperature and chance
+  of rain, plus sunrise and sunset, UV index and maximum wind. Hours that have already passed today are dimmed. Tap the
+  card to go back to the 7 days. (On match days and at 720 × 290 the sun/UV/wind line is hidden to save space.)
+- **English interface**: Settings → Dashboard → Language switches the whole dashboard between Portuguese and English
+  (dates, weekdays, weather, football, alarms, settings and messages). The page reloads by itself.
+- **Screen protection**: every 3 minutes the whole dashboard shifts by 1 or 2 pixels in a slow cycle, so the clock and
+  the cards don't stay in exactly the same place for hours. On by default; Settings → Screen to turn it off.
+
+### Fixed
+- **Parts of the dashboard could stop for good**: if the PC check, calendar, weather, GitHub, football, screen, alarm,
+  update or file-watch loop hit an unexpected error, it died silently. They now log the error and restart 30 s later.
+- **A typo in `config.json` no longer breaks things**: a number written wrong (e.g. `"tempo_min": "abc"`) used to stop that
+  part of the dashboard, and a wrong `meses_agenda` made the whole page fall back to the clock-only mode. Bad values now
+  fall back to the default, within the same limits as Settings. Saving from Settings while `config.json` has a JSON
+  error shows a clear message instead of failing.
+- **Football**: a match that ESPN never marked as finished stayed "live" forever, so the dashboard never looked for the
+  next day's matches. Four hours after kick-off it is now closed (or removed, if it never started). One malformed match
+  in ESPN's data no longer hides the others.
+- **Alarms**: if `play-audio` failed straight away, it was restarted non-stop for 10 minutes; it now gives up after 3
+  tries. Auto-stop now happens exactly at the limit (it could be up to 30 s late).
+- **Screen and brightness**: if a request to the Painel Ecrã app failed, the screen could stay in the wrong state until
+  the next change, and brightness was retried every 30 s (each try costs about a second of CPU) with an error logged
+  every time. Both now retry with growing gaps.
+- **Times like 10:75** were accepted in Settings; hours must now be 00–23 and minutes 00–59.
+- **Updating by copying the file**: a file copied with stray bytes stopped the automatic restart for good; it now waits
+  until the copy is complete and keeps the old version if the new one is broken.
+- The page now gives up on a request after 20 s (45 s for live football) instead of waiting forever if the server
+  hangs.
+
+### Changed
+- `/api/tudo` reads the configuration once per request instead of nine times (about 20 % less CPU per request).
+
 ## 1.1 — 2026-12-19
 
 ### New

@@ -1,0 +1,18 @@
+# Created by the dashboard on the phone (they hold secret addresses and tokens: never push them to GitHub)
+config.json
+config.json.tmp
+calendario_cache.json
+github_foto.img
+github_foto.img.u
+alarme_*.wav
+alarme_*.wav.tmp
+painel.log
+painel.log.1
+painel.py.anterior
+painel.py.novo
+__pycache__/
+
+# Android app: the signing key is private; the build folder is temporary
+app/chave.jks
+app/build/
+*.idsig

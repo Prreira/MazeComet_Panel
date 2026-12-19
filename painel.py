@@ -28,7 +28,6 @@ import hashlib
 import json
 import os
 import re
-import select
 import shutil
 import socket
 import signal
@@ -43,7 +42,7 @@ import urllib.request
 from flask import Flask, Response, jsonify, request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-VERSAO_NOME = "1.1"                                   # ver CHANGELOG.md
+VERSAO_NOME = "1.2"                                   # ver CHANGELOG.md
 VERSAO = os.stat(os.path.abspath(__file__)).st_mtime  # muda quando o ficheiro e atualizado
 CFG_FILE = os.path.join(BASE, "config.json")
 CACHE_CAL = os.path.join(BASE, "calendario_cache.json")
@@ -81,6 +80,8 @@ DEFAULTS = {
     "alarme_max_min": 10,              # se ninguem o parar, cala-se ao fim destes minutos
     "github_repo": None,               # "utilizador/nome" do repositorio, para procurar atualizacoes do painel.py
     "botoes": ["pc", "github", "alarme"],   # botoes por baixo da data, por esta ordem (os que faltam nao aparecem)
+    "lingua": "pt",                    # lingua do painel: "pt" ou "en"
+    "protecao_ecra": True,             # mexe tudo 1 ou 2 pixeis de vez em quando, para nao marcar o ecra
 }
 
 
@@ -114,6 +115,33 @@ def limpar_cfg_antiga():
 
 def log(msg):
     print(time.strftime("[%H:%M:%S] ") + msg, flush=True)
+
+
+def num(cfg, k):
+    """Um numero do config.json, dentro dos limites das Definicoes. Se estiver mal escrito, usa o valor por omissao
+    (assim um engano a editar o config.json a mao nao para nenhuma parte do painel)."""
+    try:
+        v = float(cfg.get(k))
+        if v != v:                                     # NaN
+            raise ValueError
+    except (TypeError, ValueError):
+        v = float(DEFAULTS[k])
+    lo, hi = NUMEROS.get(k, (v, v))
+    return max(lo, min(hi, v))
+
+
+def em_fundo(fn, *args):
+    """Corre fn numa thread. Se rebentar com um erro inesperado, regista-o e volta a arranca-la 30 s depois
+    (antes, uma parte do painel podia parar para sempre sem ninguem dar por isso)."""
+    def correr():
+        while True:
+            try:
+                fn(*args)
+                return
+            except Exception as e:  # noqa: BLE001
+                log(f"Erro inesperado em {fn.__name__}: {e!r}; recomeço daqui a 30 s.")
+                time.sleep(30)
+    threading.Thread(target=correr, name=fn.__name__, daemon=True).start()
 
 
 _cfg = {"chave": None, "cfg": dict(DEFAULTS)}
@@ -154,7 +182,7 @@ def gravar_cfg(chave, valor):
     """Muda uma so chave do config.json sem mexer no resto."""
     with _cfg_lock:                                     # ninguem le a configuracao a meio da gravacao
         _gravar_cfg(chave, valor)
-        _cfg["visto"] = -9                              # a proxima leitura ve logo a mudanca
+        _cfg["visto"], _cfg["chave"] = -9, None         # a proxima leitura ve logo a mudanca (mesmo no mesmo instante)
 
 
 def _gravar_cfg(chave, valor):
@@ -163,6 +191,8 @@ def _gravar_cfg(chave, valor):
             atual = json.load(f)
     except FileNotFoundError:
         atual = dict(DEFAULTS)
+    except ValueError as e:                             # nao grava por cima de um ficheiro que alguem esta a corrigir
+        raise ValueError(f"O config.json tem um erro ({e}); corrige-o primeiro.") from None
     atual[chave] = valor
     tmp = CFG_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -354,7 +384,7 @@ def loop_pc():
                 gravar_cfg("pc_host", onde)
             marcar_ok() if ok else marcar_desligado()
         # depois de carregar em Ligar ve de 10 em 10 s; de resto, de 10 em 10 min (ou quando lhe pedem)
-        pc_verificar.wait(10 if a_ligar() else max(1.0, float(cfg.get("pc_verificar_min") or 10)) * 60)
+        pc_verificar.wait(10 if a_ligar() else num(cfg, "pc_verificar_min") * 60)
 
 
 def vigiar_ficheiro():
@@ -364,16 +394,20 @@ def vigiar_ficheiro():
     while True:
         time.sleep(5)
         try:
-            atual = os.stat(caminho).st_mtime
-            if atual == visto:
+            st = os.stat(caminho)
+            if st.st_mtime == visto:
                 continue
-            time.sleep(1)  # deixa terminar a copia
-            atual = os.stat(caminho).st_mtime
+            time.sleep(1)                              # deixa terminar a copia
+            st2 = os.stat(caminho)
+            if (st2.st_mtime, st2.st_size) != (st.st_mtime, st.st_size):
+                continue                               # ainda a copiar: volta a ver daqui a 5 s
+            atual = st2.st_mtime
             with open(caminho, encoding="utf-8") as f:
                 compile(f.read(), caminho, "exec")
-        except SyntaxError as e:
+        except (SyntaxError, ValueError) as e:        # ValueError: ficheiro com bytes estranhos (copia estragada)
             visto = atual
-            print(f">> painel.py novo tem erro de sintaxe (linha {e.lineno}); mantenho a versao antiga.", flush=True)
+            linha = f" (linha {e.lineno})" if getattr(e, "lineno", None) else ""
+            print(f">> painel.py novo tem um erro{linha}; mantenho a versao antiga.", flush=True)
             continue
         except OSError:
             continue
@@ -522,7 +556,7 @@ def janela(cfg):
     """Do inicio do mes anterior ate ao fim do ultimo mes que se pode ver (mais uma semana de folga)."""
     hoje = dt.date.today()
     ini = (hoje.replace(day=1) - dt.timedelta(days=1)).replace(day=1) - dt.timedelta(days=7)
-    m = hoje.month + max(0, int(cfg["meses_agenda"]))  # indice (0-based) do mes a seguir ao ultimo
+    m = hoje.month + int(num(cfg, "meses_agenda"))  # indice (0-based) do mes a seguir ao ultimo
     fim = dt.date(hoje.year + m // 12, m % 12 + 1, 1) + dt.timedelta(days=7)
     return ini, fim
 
@@ -593,7 +627,7 @@ def atualizar_calendarios(cfg):
 def loop_cal():
     while True:
         cfg = load_cfg()
-        espera = max(1.0, float(cfg["calendario_min"])) * 60
+        espera = num(cfg, "calendario_min") * 60
         if not lista_cal(cfg):
             novo_cal_estado(configurado=False, ok=None, erro=None, t=None, a_ler=False, eventos=[])
         else:
@@ -706,11 +740,38 @@ def obter_json(url, params):
 def ler_tempo(local):
     d = obter_json(METEO_URL, {
         "latitude": local["lat"], "longitude": local["lon"],
-        "current": "temperature_2m,weather_code,is_day", "timezone": "auto", "forecast_days": 1})
+        "current": "temperature_2m,weather_code,is_day", "timezone": "auto", "forecast_days": 7,
+        "daily": "weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,"
+                 "sunrise,sunset,uv_index_max,wind_speed_10m_max",
+        "hourly": "temperature_2m,weather_code,precipitation_probability,is_day"})
     cur = d["current"]
     cod = int(cur.get("weather_code") or 0)
+    dias, dd, hh = [], d.get("daily") or {}, d.get("hourly") or {}
+    horas = {}                                                     # de 3 em 3 horas, das 06h as 21h
+    for i, quando_h in enumerate(hh.get("time") or []):
+        try:
+            dia, h = quando_h[:10], int(quando_h[11:13])
+            if h in (6, 9, 12, 15, 18, 21):
+                chuva = (hh.get("precipitation_probability") or [None] * (i + 1))[i]
+                horas.setdefault(dia, []).append({"h": h, "cod": int(hh["weather_code"][i] or 0),
+                                                  "t": round(float(hh["temperature_2m"][i])),
+                                                  "chuva": None if chuva is None else int(chuva),
+                                                  "dia": bool((hh.get("is_day") or [1] * (i + 1))[i])})
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+    for i, dia in enumerate(dd.get("time") or []):                 # previsao dos proximos 7 dias (hoje incluido)
+        try:
+            chuva = (dd.get("precipitation_probability_max") or [None] * 7)[i]
+            dias.append({"d": dia, "cod": int(dd["weather_code"][i] or 0), "max": round(float(dd["temperature_2m_max"][i])),
+                         "min": round(float(dd["temperature_2m_min"][i])), "chuva": None if chuva is None else int(chuva),
+                         "horas": horas.get(dia, []), "sol": [str((dd.get(c) or [""] * 7)[i] or "")[11:16] for c in ("sunrise", "sunset")],
+                         "uv": None if (dd.get("uv_index_max") or [None] * 7)[i] is None else round(float(dd["uv_index_max"][i])),
+                         "vento": None if (dd.get("wind_speed_10m_max") or [None] * 7)[i] is None
+                         else round(float(dd["wind_speed_10m_max"][i]))})
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
     return {"temp": round(float(cur["temperature_2m"])), "codigo": cod, "dia": bool(cur.get("is_day", 1)),
-            "desc": DESC_TEMPO.get(cod, "")}
+            "desc": DESC_TEMPO.get(cod, ""), "dias": dias[:7]}
 
 
 tempo_estado = {"dados": None, "t": 0.0}
@@ -722,7 +783,7 @@ def loop_tempo():
     while True:
         cfg = load_cfg()
         local = cfg.get("tempo")
-        espera = max(5.0, float(cfg["tempo_min"])) * 60
+        espera = num(cfg, "tempo_min") * 60
         if not local:
             tempo_estado = {"dados": None, "t": 0.0}
         else:
@@ -799,7 +860,7 @@ def ler_github_pagina(u):
         with urllib.request.urlopen(pedido, timeout=30) as r:
             html = r.read(3_000_000).decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
-        raise RuntimeError("esse utilizador não existe no GitHub" if e.code == 404 else f"o GitHub respondeu {e.code}")
+        raise RuntimeError("esse utilizador não existe no GitHub" if e.code == 404 else f"o GitHub respondeu {e.code}") from None
     dias = {}
     for tag in re.findall(r"<(?:td|rect)\b[^>]*\bdata-date=[^>]*>", html):
         a = dict(re.findall(r'([\w-]+)="([^"]*)"', tag))
@@ -831,7 +892,7 @@ def ler_github_api(u, token):
         with urllib.request.urlopen(pedido, timeout=30) as r:
             d = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        raise RuntimeError("o GitHub recusou o token" if e.code in (401, 403) else f"o GitHub respondeu {e.code}")
+        raise RuntimeError("o GitHub recusou o token" if e.code in (401, 403) else f"o GitHub respondeu {e.code}") from None
     user = (d.get("data") or {}).get("user")
     if not user:
         raise RuntimeError("esse utilizador não existe no GitHub")
@@ -854,7 +915,8 @@ def atualizar_foto_gh(u):
     """Vai buscar a foto do perfil uma vez por dia (fica no telemovel entre arranques)."""
     try:
         st = os.stat(FOTO_GH)
-        dono = open(FOTO_GH + ".u", encoding="utf-8").read().strip()
+        with open(FOTO_GH + ".u", encoding="utf-8") as f:
+            dono = f.read().strip()
         if dono == u and time.time() - st.st_mtime < 86400:
             github["foto"] = github["foto"] or int(st.st_mtime)
             return
@@ -981,6 +1043,24 @@ NOMES_PT = {"Spain": "Espanha", "Germany": "Alemanha", "France": "França", "Ita
             "Ghana": "Gana", "Nigeria": "Nigéria", "Algeria": "Argélia", "Tunisia": "Tunísia", "Canada": "Canadá",
             "Colombia": "Colômbia", "Australia": "Austrália", "Qatar": "Catar", "Iran": "Irão"}
 # estado do jogo -> texto (o resto usa o relogio, ex.: 67')
+NOMES_LIGAS_EN = {"por.1": "Liga Portugal", "por.taca.portugal": "Portuguese Cup", "uefa.champions": "Champions League",
+                  "uefa.europa": "Europa League", "uefa.europa.conf": "Conference League", "club.friendly": "Friendly",
+                  "uefa.nations": "Nations League", "uefa.euroq": "Euro qualifying", "fifa.worldq.uefa": "World Cup qualifying",
+                  "fifa.friendly": "Friendly", "uefa.euro": "Euro", "fifa.world": "World Cup"}
+FASES_EN = {"STATUS_HALFTIME": "Half-time", "STATUS_FULL_TIME": "Full time", "STATUS_FINAL": "Full time",
+            "STATUS_FINAL_AET": "Full time (a.e.t.)", "STATUS_FINAL_PEN": "Full time (pens)", "STATUS_SHOOTOUT": "Penalties",
+            "STATUS_END_OF_REGULATION": "End of normal time", "STATUS_END_OF_EXTRATIME": "End of extra time",
+            "STATUS_POSTPONED": "Postponed", "STATUS_CANCELED": "Cancelled", "STATUS_ABANDONED": "Abandoned",
+            "STATUS_SUSPENDED": "Suspended", "STATUS_DELAYED": "Delayed"}
+
+
+NOMES_EN = {v: k for k, v in NOMES_PT.items()}   # para a interface em ingles (Espanha -> Spain)
+
+
+def lingua_cfg(cfg):
+    return "en" if cfg.get("lingua") == "en" else "pt"
+
+
 FASES = {"STATUS_HALFTIME": "Intervalo", "STATUS_FULL_TIME": "Terminou", "STATUS_FINAL": "Terminou",
          "STATUS_FINAL_AET": "Terminou (prol.)", "STATUS_FINAL_PEN": "Terminou (pen.)", "STATUS_SHOOTOUT": "Penáltis",
          "STATUS_END_OF_REGULATION": "Fim do tempo regulamentar", "STATUS_END_OF_EXTRATIME": "Fim do prolongamento",
@@ -1063,26 +1143,29 @@ def jogos_do_dia(cfg, dia):
             erros += 1
             continue
         for ev in (d or {}).get("events") or []:
-            comp = (ev.get("competitions") or [{}])[0]
-            cs = comp.get("competitors") or []
-            ids = {str((c.get("team") or {}).get("id") or c.get("id")) for c in cs}
-            minhas = [i for i in ids if i in seguidas]
-            if len(cs) != 2 or not minhas:
+            try:                                   # um jogo com dados estranhos e ignorado, os outros continuam
+                comp = (ev.get("competitions") or [{}])[0]
+                cs = comp.get("competitors") or []
+                ids = {str((c.get("team") or {}).get("id") or c.get("id")) for c in cs}
+                minhas = [i for i in ids if i in seguidas]
+                if len(cs) != 2 or not minhas:
+                    continue
+                casa = next((c for c in cs if c.get("homeAway") == "home"), cs[0])
+                fora = next((c for c in cs if c is not casa), cs[1])
+                st = comp.get("status") or ev.get("status") or {}
+                tipo = st.get("type") or {}
+                achados[str(ev["id"])] = {
+                    "id": str(ev["id"]), "liga": slug, "liga_nome": NOMES_LIGAS.get(slug, slug),
+                    "inicio": quando(ev.get("date")), "hora_certa": comp.get("timeValid", True) is not False,
+                    "seguida": minhas[0],
+                    "casa": {"id": str(casa.get("id") or (casa.get("team") or {}).get("id")),
+                             "nome": nome_equipa(casa.get("team") or {}), "golos": int(float(casa.get("score") or 0))},
+                    "fora": {"id": str(fora.get("id") or (fora.get("team") or {}).get("id")),
+                             "nome": nome_equipa(fora.get("team") or {}), "golos": int(float(fora.get("score") or 0))},
+                    "estado": tipo.get("state") or "pre", "fase": tipo.get("name") or "",
+                    "relogio": st.get("displayClock") or "", "golo_t": 0.0}
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError):
                 continue
-            casa = next((c for c in cs if c.get("homeAway") == "home"), cs[0])
-            fora = next((c for c in cs if c is not casa), cs[1])
-            st = comp.get("status") or ev.get("status") or {}
-            tipo = st.get("type") or {}
-            achados[str(ev["id"])] = {
-                "id": str(ev["id"]), "liga": slug, "liga_nome": NOMES_LIGAS.get(slug, slug),
-                "inicio": quando(ev.get("date")), "hora_certa": comp.get("timeValid", True) is not False,
-                "seguida": minhas[0],
-                "casa": {"id": str(casa.get("id") or casa["team"].get("id")), "nome": nome_equipa(casa.get("team") or {}),
-                         "golos": int(float(casa.get("score") or 0))},
-                "fora": {"id": str(fora.get("id") or fora["team"].get("id")), "nome": nome_equipa(fora.get("team") or {}),
-                         "golos": int(float(fora.get("score") or 0))},
-                "estado": tipo.get("state") or "pre", "fase": tipo.get("name") or "", "relogio": st.get("displayClock") or "",
-                "golo_t": 0.0}
     if erros == len(ligas) and ligas:
         raise RuntimeError("não consegui falar com a ESPN")
     return sorted(achados.values(), key=lambda j: j["inicio"] or 0)
@@ -1142,6 +1225,15 @@ def loop_futebol():
             for j in futebol["jogos"]:
                 if j["estado"] != "post" and j["inicio"] and agora >= j["inicio"] - 600 and agora < j["inicio"] + 4 * 3600:
                     mudou |= atualizar_jogo(j)
+            # 4 h depois da hora marcada sem a ESPN o dar por acabado: um jogo "em direto" passa a terminado e um que
+            # nunca comecou (adiado) sai da lista. Antes ficavam para sempre e o painel nunca procurava os jogos do dia
+            # seguinte (e a pagina ficava a perguntar pelo resultado sem parar).
+            velhos = [j for j in futebol["jogos"] if j["estado"] != "post" and j["inicio"] and agora >= j["inicio"] + 4 * 3600]
+            if velhos:
+                futebol["jogos"] = [j for j in futebol["jogos"] if not (j in velhos and j["estado"] == "pre")]
+                for j in velhos:
+                    j["estado"] = "post"
+                mudou = True
             if mudou:
                 futebol_mudou()
             futebol["erro"] = None
@@ -1155,7 +1247,7 @@ def loop_futebol():
         agora = time.time()
         pendentes = [j for j in futebol["jogos"] if j["estado"] != "post" and j["inicio"]]
         if any(em_jogo(j) for j in pendentes):
-            espera = max(3.0, float(cfg.get("futebol_seg") or 8))
+            espera = num(cfg, "futebol_seg")
         elif any(j["estado"] == "in" for j in pendentes):
             espera = 30.0
         elif any(agora >= j["inicio"] - 600 for j in pendentes):
@@ -1173,16 +1265,18 @@ def loop_futebol():
         futebol_acordar.wait(espera)                   # as definicoes acordam-no quando as equipas mudam
 
 
-def futebol_para_pagina():
+def futebol_para_pagina(cfg=None):
     agora = time.time()
-    js = []
+    js, en = [], lingua_cfg(cfg or load_cfg()) == "en"
+    trad = (lambda e: dict(e, nome=NOMES_EN.get(e["nome"], e["nome"]))) if en else (lambda e: e)
     for j in futebol["jogos"]:
         if j["estado"] == "post" and j["inicio"] and dt.date.fromtimestamp(j["inicio"]) != dt.date.today():
             continue                                # o resultado final fica ate ao fim do dia
         golo = agora - j.get("golo_t", 0) if j.get("golo_t") else None
-        js.append({"id": j["id"], "liga": j["liga_nome"], "inicio": int(j["inicio"] * 1000) if j["inicio"] else None,
-                   "hora_certa": j["hora_certa"], "estado": j["estado"], "fase": FASES.get(j["fase"], ""),
-                   "relogio": j["relogio"], "casa": j["casa"], "fora": j["fora"], "seguida": j["seguida"],
+        js.append({"id": j["id"], "liga": NOMES_LIGAS_EN.get(j["liga"], j["liga_nome"]) if en else j["liga_nome"],
+                   "inicio": int(j["inicio"] * 1000) if j["inicio"] else None,
+                   "hora_certa": j["hora_certa"], "estado": j["estado"], "fase": (FASES_EN if en else FASES).get(j["fase"], ""),
+                   "relogio": j["relogio"], "casa": trad(j["casa"]), "fora": trad(j["fora"]), "seguida": j["seguida"],
                    "golo": golo is not None and golo < 90, "golo_nosso": j.get("golo_de") == j["seguida"]})
     return {"rev": futebol["rev"], "jogos": js}
 
@@ -1226,7 +1320,7 @@ APP_ECRA = "pt.painel.ecra/.Recetor"
 INTENT_LIGAR = "pt.painel.ecra.LIGAR"
 INTENT_DESLIGAR = "pt.painel.ecra.DESLIGAR"
 INTENT_BRILHO = "pt.painel.ecra.BRILHO"
-ecra = {"ligado": True, "enviado": None, "brilho": None}
+ecra = {"ligado": True, "enviado": None, "brilho": None, "falhas_e": 0, "espera_e": 0.0, "falhas_b": 0, "espera_b": 0.0}
 
 
 def minutos(hhmm):
@@ -1263,7 +1357,7 @@ def ecra_desejado(cfg, agora):
     if p["ligado"]:
         return True
     desligado_ha = time.time() - (p.get("falha_desde") or time.time())
-    return desligado_ha < float(cfg["noite_espera_min"]) * 60
+    return desligado_ha < num(cfg, "noite_espera_min") * 60
 
 
 def brilho_desejado(cfg, agora):
@@ -1273,12 +1367,17 @@ def brilho_desejado(cfg, agora):
     if alarme["a_tocar"]:
         return "auto"                                  # a tocar: o brilho segue a luz do quarto
     dia = cfg.get("brilho_dia", "auto")
+    try:
+        base = 60 if dia == "auto" else max(1, min(100, int(dia)))   # do brilho automatico desce a partir de 60 %
+    except (TypeError, ValueError):
+        dia, base = "auto", 60                         # mal escrito no config.json: fica no automatico
+    if dia != "auto":
+        dia = base
     desde = janela_horas(cfg["brilho_inicio"], cfg.get("noite_fim") or "07:30", agora)
     if desde is None:
         return dia
-    base = 60 if dia == "auto" else int(dia)          # do brilho automatico desce a partir de 60 %
-    fim = max(1, min(100, int(cfg.get("brilho_noite", 20))))
-    p = min(1.0, desde / max(1.0, float(cfg.get("brilho_transicao_min", 60))))
+    fim = int(num(cfg, "brilho_noite"))
+    p = min(1.0, desde / max(1.0, num(cfg, "brilho_transicao_min")))
     return int(round((base + (fim - base) * p) / 2) * 2)  # degraus de 2 %
 
 
@@ -1310,10 +1409,10 @@ def enviar_ecra(ligar, detalhado=False):
     return ok
 
 
-def enviar_brilho(nivel, detalhado=False):
+def enviar_brilho(nivel, detalhado=False, avisar=True):
     ok, saida = enviar_app(INTENT_BRILHO, ["--ei", "nivel", "-1" if nivel == "auto" else str(int(nivel))],
                            detalhado=detalhado)
-    if detalhado or not ok:
+    if detalhado or (not ok and avisar):
         log(f"Brilho: {'automático' if nivel == 'auto' else str(nivel) + ' %'}"
             + ("." if ok else f" (falhou: {saida[-200:]})"))
     return ok
@@ -1348,17 +1447,25 @@ def loop_ecra():
             if agora_dentro and dentro is False:
                 pc_verificar.set()                     # comecou uma janela: ve ja se o PC esta ligado
             dentro = agora_dentro
-            d = ecra_desejado(cfg, agora)
+            d, t = ecra_desejado(cfg, agora), time.time()
             if d is not None:
                 ecra["ligado"] = d
-                if d != ecra["enviado"]:
-                    if ecra["enviado"] is not None or not d:  # ao arrancar de dia nao e preciso fazer nada
-                        enviar_ecra(d)
-                    ecra["enviado"] = d
+                if d != ecra["enviado"] and (t >= ecra["espera_e"] or d != ecra.get("pedido_e")):
+                    ecra["pedido_e"] = d
+                    if ecra["enviado"] is None and d:  # ao arrancar de dia nao e preciso fazer nada
+                        ecra["enviado"] = d
+                    elif enviar_ecra(d):
+                        ecra.update(enviado=d, falhas_e=0, espera_e=0.0)
+                    else:                              # falhou: tenta de novo daqui a 1, 2, 4... ate 30 min
+                        ecra["falhas_e"] += 1
+                        ecra["espera_e"] = t + min(1800, 60 * 2 ** min(ecra["falhas_e"] - 1, 5))
             b = brilho_desejado(cfg, agora)
-            if b is not None and b != ecra["brilho"]:
-                if enviar_brilho(b):
-                    ecra["brilho"] = b
+            if b is not None and b != ecra["brilho"] and t >= ecra["espera_b"]:
+                if enviar_brilho(b, avisar=ecra["falhas_b"] in (0, 3)):
+                    ecra.update(brilho=b, falhas_b=0, espera_b=0.0)
+                else:                                  # sem a app (ou o "am" falhou): 2, 4, 8... ate 60 min
+                    ecra["falhas_b"] += 1
+                    ecra["espera_b"] = t + min(3600, 120 * 2 ** min(ecra["falhas_b"] - 1, 5))
         except Exception as e:  # noqa: BLE001
             log(f"Ecrã: erro inesperado: {e}")
         ecra_acordar.wait(30)                          # o despertador acorda-o mais cedo
@@ -1376,8 +1483,14 @@ alarme_acordar = threading.Event()
 ecra_acordar = threading.Event()
 
 
+_tocador = {"t": -1e9, "prog": None}
+
+
 def tocador():
-    return shutil.which("play-audio")
+    """O programa do som (procura-o no maximo de 5 em 5 min: a pagina pergunta de 30 em 30 s)."""
+    if time.monotonic() - _tocador["t"] > 300:
+        _tocador.update(t=time.monotonic(), prog=shutil.which("play-audio"))
+    return _tocador["prog"]
 
 
 def alarmes_cfg(cfg):
@@ -1445,7 +1558,7 @@ def som_alarme(desde):
     except OSError as e:
         log(f"Despertador: não consegui criar o som ({e}).")
         return
-    n = 0
+    n, rapidas = 0, 0
     while (alarme["a_tocar"] or {}).get("desde") == desde:
         f = SONS_ALARME[0 if n < 6 else (1 if n < 14 else 2)]
         try:
@@ -1454,9 +1567,19 @@ def som_alarme(desde):
         except OSError as e:
             log(f"Despertador: o play-audio falhou ({e}).")
             return
-        alarme["proc"] = p
+        alarme["proc"], t0 = p, time.monotonic()
         p.wait()
         n += 1
+        if (alarme["a_tocar"] or {}).get("desde") != desde:
+            break
+        # o som dura 2,6 s: se o play-audio sai logo, esta a falhar. Antes repetia-o sem parar durante 10 min
+        # (centenas de processos por minuto); agora tenta 3 vezes e desiste (a pagina toca os bipes dela)
+        rapidas = rapidas + 1 if time.monotonic() - t0 < 1.0 else 0
+        if rapidas >= 3:
+            log("Despertador: o play-audio não está a tocar o som (sai logo); desisto deste toque.")
+            return
+        if rapidas:
+            time.sleep(1)
 
 
 def calar():
@@ -1489,10 +1612,10 @@ def parar_alarme(adiar=False, motivo=""):
         alarme["a_tocar"] = None
         if adiar:
             alarme["soneca"] = {"id": a["id"], "hora": a["hora"],
-                                "t": time.time() + float(cfg.get("soneca_min", 5)) * 60}
+                                "t": time.time() + num(cfg, "soneca_min") * 60}
         alarme["depois"] = time.time() + 5 * 60         # o ecra fica aceso mais 5 min
     calar()
-    log(f"Despertador das {a['hora']}: " + (f"adiado {cfg.get('soneca_min', 5)} min." if adiar else
+    log(f"Despertador das {a['hora']}: " + (f"adiado {num(cfg, 'soneca_min'):g} min." if adiar else
                                             "parado" + (f" ({motivo})." if motivo else ".")))
     alarme_acordar.set()
     ecra_acordar.set()
@@ -1510,9 +1633,11 @@ def loop_alarmes():
         espera = 30.0
         try:
             cfg, agora = load_cfg(), dt.datetime.now()
-            a_tocar = alarme["a_tocar"]
-            if a_tocar and time.time() - a_tocar["desde"] > float(cfg.get("alarme_max_min", 10)) * 60:
+            a_tocar, maximo = alarme["a_tocar"], num(cfg, "alarme_max_min") * 60
+            if a_tocar and time.time() - a_tocar["desde"] >= maximo:
                 parar_alarme(motivo="ninguém o parou")
+            elif a_tocar:
+                espera = min(espera, a_tocar["desde"] + maximo - time.time())   # cala-se a hora certa
             son = alarme["soneca"]
             if son and time.time() >= son["t"]:
                 tocar_alarme(son["id"], son["hora"])
@@ -1542,8 +1667,8 @@ def loop_alarmes():
         alarme_acordar.wait(max(0.2, min(espera + 0.05, 30)))
 
 
-def alarmes_para_pagina():
-    cfg, agora = load_cfg(), dt.datetime.now()
+def alarmes_para_pagina(cfg=None):
+    cfg, agora = cfg or load_cfg(), dt.datetime.now()
     lista, prox = alarmes_cfg(cfg), None
     for a in lista:
         t = proximo_toque(a, agora) if a["ativo"] else None
@@ -1553,7 +1678,7 @@ def alarmes_para_pagina():
     t, s = alarme["a_tocar"], alarme["soneca"]
     if s and (prox is None or s["t"] * 1000 < prox):
         prox = int(s["t"] * 1000)
-    return {"lista": lista, "prox": prox, "som": bool(tocador()), "soneca_min": cfg.get("soneca_min", 5),
+    return {"lista": lista, "prox": prox, "som": bool(tocador()), "soneca_min": int(num(cfg, "soneca_min")),
             "a_tocar": {"hora": t["hora"], "desde": int(t["desde"] * 1000)} if t else None,
             "soneca": {"hora": s["hora"], "t": int(s["t"] * 1000)} if s else None}
 
@@ -1636,6 +1761,8 @@ def definicoes_para_pagina():
     cfg = load_cfg()
     v = {k: cfg.get(k) for k in (*NUMEROS, *HORAS, "brilho_dia", "pc_mac", "github", "github_repo")}
     v["botoes"] = botoes_cfg(cfg)
+    v["lingua"] = lingua_cfg(cfg)
+    v["protecao_ecra"] = cfg.get("protecao_ecra", True) is not False
     v["tempo"] = cfg["tempo"].get("nome") if isinstance(cfg.get("tempo"), dict) else None
     v["futebol"] = [{"id": str(e.get("id") or ""), "nome": str(e.get("nome") or ""), "ligas": list(e.get("ligas") or []),
                      "ativo": e.get("ativo", True) is not False} for e in cfg.get("futebol") or [] if isinstance(e, dict)]
@@ -1644,7 +1771,8 @@ def definicoes_para_pagina():
         u = normalizar_url(c if isinstance(c, str) else (c or {}).get("url"))
         if u:
             cals.append(mascarar(u))
-    return {"v": v, "calendarios": cals, "ligas": [{"slug": s, "nome": n} for s, n in NOMES_LIGAS.items()],
+    nomes_ligas = NOMES_LIGAS_EN if lingua_cfg(cfg) == "en" else NOMES_LIGAS
+    return {"v": v, "calendarios": cals, "ligas": [{"slug": s, "nome": n} for s, n in nomes_ligas.items()],
             "pc_ip": cfg.get("pc_host"), "token_gh": bool(cfg.get("github_token")),
             "versao": f"{VERSAO_NOME} · " + time.strftime("%d/%m/%Y", time.localtime(VERSAO)), "atual": atualizacao_para_pagina(),
             "botoes_todos": [{"id": b, "nome": n} for b, n in BOTOES.items()]}
@@ -1697,6 +1825,10 @@ def guardar_definicoes(d):
                 txt = str(val or "").strip()
                 gravar_cfg("tempo", procurar_local(txt) if txt else None)
                 tempo_acordar.set()
+            elif k == "lingua":
+                gravar_cfg("lingua", "en" if val == "en" else "pt")
+            elif k == "protecao_ecra":
+                gravar_cfg("protecao_ecra", bool(val))
             elif k == "botoes":
                 if not isinstance(val, list):
                     return "Lista de botões inválida."
@@ -1859,7 +1991,8 @@ def atualizacao_para_pagina():
 
 
 def hora_valida(a):
-    return bool(re.fullmatch(r"\d{1,2}:\d{2}", a)) and minutos(a) < 1440
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(a or "").strip())
+    return bool(m) and int(m.group(1)) < 24 and int(m.group(2)) < 60
 
 
 def configurar_noite(args):
@@ -1953,7 +2086,8 @@ app = Flask(__name__)
 
 @app.get("/")
 def pagina():
-    return Response(PAGINA.replace("__VERSAO__", repr(VERSAO)), mimetype="text/html",
+    return Response(PAGINA.replace("__VERSAO__", repr(VERSAO)).replace("__LINGUA__", json.dumps(lingua_cfg(load_cfg()))),
+                    mimetype="text/html",
                     headers={"Cache-Control": "no-cache"})
 
 
@@ -2026,22 +2160,23 @@ def icone(n):
 @app.get("/api/tudo")
 def api_tudo():
     """Um so pedido para tudo. Os eventos so seguem quando mudaram (rev diferente)."""
-    c, p = cal_estado, estado
+    c, p, cfg = cal_estado, estado, load_cfg()
     cal = {k: c[k] for k in ("configurado", "ok", "erro", "t", "a_ler", "rev")}
-    cal["meses"] = int(load_cfg()["meses_agenda"])
+    cal["meses"] = int(num(cfg, "meses_agenda"))
     if request.args.get("rev") != str(c["rev"]):
         cal["eventos"] = c["eventos"]
-    g = {"configurado": bool(utilizador_gh(load_cfg().get("github"))), "ok": github["ok"], "erro": github["erro"],
+    g = {"configurado": bool(utilizador_gh(cfg.get("github"))), "ok": github["ok"], "erro": github["erro"],
          "rev": github["rev"], "total": github["total"], "foto": github["foto"]}
     if request.args.get("grev") != str(github["rev"]):
         g["dias"] = github["dias"]
     return jsonify({"versao": VERSAO, "cal": cal, "tempo": tempo_estado["dados"], "ecra": ecra["ligado"], "github": g,
-                    "futebol": futebol_para_pagina(), "alarmes": alarmes_para_pagina(),
-                    "atualizacao": atual["estado"] == "nova", "botoes": botoes_cfg(load_cfg()),
+                    "futebol": futebol_para_pagina(cfg), "alarmes": alarmes_para_pagina(cfg),
+                    "atualizacao": atual["estado"] == "nova", "botoes": botoes_cfg(cfg),
+                    "lingua": lingua_cfg(cfg), "protecao": cfg.get("protecao_ecra", True) is not False,
                     "pc": {"ligado": p["ligado"], "sem_rede": p["sem_rede"], "a_ligar": a_ligar(),
                            "visto": int(p["t"] * 1000) if p["t"] else None,
                            "desde": int(p["desde"] * 1000) if p["desde"] else None,
-                           "pode_ligar": bool(normalizar_mac(load_cfg().get("pc_mac")))}})
+                           "pode_ligar": bool(normalizar_mac(cfg.get("pc_mac")))}})
 
 
 _ultima_verificacao = [0.0]
@@ -2200,7 +2335,9 @@ button:disabled{opacity:.3;cursor:default}
 .lado{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:space-between;margin-left:16px;padding:4px 0 1px}
 .info{min-width:0}
 .clima{display:flex;align-items:center;margin-top:12px;min-width:0}
-.tempo{display:flex;align-items:center;font-size:24px;font-weight:500;white-space:nowrap;margin-right:14px}
+.tempo{display:flex;align-items:center;font-size:24px;font-weight:500;white-space:nowrap;margin:0 6px 0 -8px;
+       padding:2px 10px 2px 8px;border-radius:18px;cursor:pointer;transition:background .15s}
+.tempo.ativo{background:var(--c3)}
 .tempo svg{width:30px;height:30px;margin-right:6px;flex:none}
 .dt{min-width:0}
 #dsem{font-size:22px;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2240,6 +2377,33 @@ button:disabled{opacity:.3;cursor:default}
 .pcl .tx small{display:block;font-size:13px;line-height:1.3;color:var(--onv);overflow:hidden;text-overflow:ellipsis}
 .pcl .tx code{font:11.5px "Roboto Mono",monospace;color:var(--on)}
 .pcl .bton{margin-left:10px}
+/* previsao dos proximos 7 dias (toca no tempo) */
+.prev{display:flex;align-items:center;justify-content:space-between;padding:8px 10px}
+.pd{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;text-align:center}
+.pdd{font-size:12.5px;font-weight:600;color:var(--onv)}.pd.hj .pdd{color:var(--pri)}
+.pd svg{width:30px;height:30px;margin:4px 0 3px}
+.pd b{font-size:16px;font-weight:600;font-feature-settings:"tnum"}
+.pd small{font-size:13px;color:var(--onv);font-feature-settings:"tnum"}
+.pch{font-size:11.5px;font-weight:600;color:#8AB4F8;height:14px;margin-top:1px}
+.pd{cursor:pointer}.pd.passou{opacity:.4}
+.prev.horas{flex-direction:column;align-items:stretch;justify-content:center;cursor:pointer}
+.phc{display:flex;align-items:baseline;justify-content:space-between;padding:0 6px 3px;white-space:nowrap}
+.phc b{font-size:13px;font-weight:600;color:var(--pri)}.phc span{font-size:12px;color:var(--onv)}
+.phl{display:flex}
+@media (min-height:321px){body:not(.comjogo) .horas.rod{padding-top:5px;padding-bottom:4px}body:not(.comjogo) .horas.rod .pd svg{width:26px;height:26px;margin:1px 0 0}}
+.phr{font-size:12px;line-height:15px;color:var(--onv);text-align:center;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.comjogo .phr{display:none}
+.seg{display:flex;flex:none}
+.seg button{height:34px;padding:0 13px;background:var(--c4);color:var(--onv);font-size:14px;font-weight:600}
+.seg button:first-child{border-radius:17px 0 0 17px}.seg button:last-child{border-radius:0 17px 17px 0;margin-left:2px}
+.seg button.on{background:var(--pri);color:var(--onpri)}
+body:not(.comjogo) .prev{flex:1 1 auto}
+.comjogo .prev{padding:5px 6px}   /* com jogo: o dia por cima e o icone ao lado da maxima */
+.comjogo .pd{display:grid;grid-template-columns:auto auto;justify-content:center;align-items:center;column-gap:1px}
+.comjogo .pdd{grid-column:1/3;font-size:11.5px}.comjogo .pd svg{width:19px;height:19px;margin:1px 0 0}
+.comjogo .pd b{font-size:13px}.comjogo .pd small,.comjogo .pch{display:none}
+.comjogo .phc{padding-bottom:1px}.comjogo .phc b{font-size:11.5px}.comjogo .phc span{font-size:11px}
+
 /* sem jogo, o cartao do PC ocupa o espaco todo dos eventos */
 body:not(.comjogo) .pcl{flex:1 1 auto;padding:12px 16px 12px 18px}
 body:not(.comjogo) .pcl .pci{width:56px;height:56px;border-radius:28px;margin-right:14px}
@@ -2427,6 +2591,9 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
   .agenda{margin-top:9px}
   .ev{padding:5px 12px 5px 12px}.ev b{font-size:15px}.ev small{font-size:12px}.ev .cor{height:28px}.fx{font-size:11.5px;padding:5px 8px}
   .msg{padding:8px 14px 9px}
+  .pd svg{width:22px;height:22px;margin:2px 0 1px}.pd b{font-size:14px}.pd small{font-size:12px}.pch{font-size:10.5px;height:12px;margin-top:0}
+  .pdd{font-size:11.5px}body:not(.comjogo) .prev{padding:4px 8px}
+  .phc{padding-bottom:0}.phc b{font-size:12px}.phc span{font-size:11px}.comjogo .phc{display:none}.phr{display:none}
   .pcl{padding:5px 8px 5px 10px}.pcl .pci{width:36px;height:36px;margin-right:10px}.pcl .tx b{font-size:15px}.pcl .tx small{font-size:12px}
   .pcl .bton{height:32px;padding:0 12px}
   body:not(.comjogo) .pcl .pci{width:48px;height:48px}body:not(.comjogo) .pcl .tx b{font-size:18px}body:not(.comjogo) .pcl .bton{height:40px}
@@ -2486,6 +2653,69 @@ var p2=function(n){return ('0'+n).slice(-2)};
 var DS=['Domingo','Segunda','Terça','Quarta','Quinta','Sexta','Sábado'],DC=['dom','seg','ter','qua','qui','sex','sáb'];
 var MS=['jan','fev','mar','abr','mai','jun','jul','ago','set','out','nov','dez'];
 var ML=['janeiro','fevereiro','março','abril','maio','junho','julho','agosto','setembro','outubro','novembro','dezembro'];
+/* ================= lingua (Definicoes -> Lingua). Os textos estao escritos em portugues; em ingles troca-os aqui ================= */
+var L=__LINGUA__;
+var EN={'Hoje':'Today','Amanhã':'Tomorrow','Ontem':'Yesterday','a começar':'starting','a terminar':'ending','em ':'in ',
+ 'Agora · até ':'Now · until ','Até ':'Until ','Todo o dia':'All day','Desde as ':'Since ','visto às ':'seen at ',
+ ' · visto às ':' · seen at ','daqui a ':'in ','amanhã':'tomorrow','toca ':'rings ','agora':'now',
+ 'Sem eventos':'No events','Liga o Google Calendar':'Connect Google Calendar',
+ 'No Termux: <code>python painel.py --calendario</code>':'In Termux: <code>python painel.py --calendario</code>',
+ 'Calendário indisponível':'Calendar unavailable','A ler o calendário…':'Reading the calendar…','Agenda livre':'Nothing scheduled',
+ 'Nada marcado nos próximos meses':'Nothing in the coming months','Sem previsão':'No forecast',
+ 'Ainda não há previsão para os próximos dias.':'There is no forecast for the coming days yet.','‹ 7 dias':'‹ 7 days',
+ 'Não consegui ligar':'Couldn’t turn it on','A ligar…':'Turning on…','Pode demorar até um minuto':'It can take up to a minute',
+ 'Ligado':'On','Desligado':'Off','A procurar…':'Searching…','Sem rede':'No network',
+ 'Não consigo ver o PC na rede':'Can’t see the PC on the network','Ligar':'Turn on','Erro desconhecido':'Unknown error',
+ 'Para o ligares daqui: <code>python painel.py --ligar &lt;MAC&gt;</code>':'To turn it on from here: <code>python painel.py --ligar &lt;MAC&gt;</code>',
+ 'Hoje, hora por confirmar':'Today, time TBC','Terminou':'Full time','GOLO':'GOAL',
+ 'no último ano':'in the last year','dia seguido':'day in a row','dias seguidos':'days in a row','esta semana':'this week',
+ 'Falta o utilizador':'Username missing','No Termux corre':'In Termux run','Não consegui ler o GitHub':'Couldn’t read GitHub',
+ 'A carregar o GitHub…':'Loading GitHub…',' contribuição':' contribution',' contribuições':' contributions','Nenhuma contribuição':'No contributions',
+ 'Uma vez':'Once','Todos os dias':'Every day','Dias úteis':'Weekdays','Fim de semana':'Weekends','Despertadores':'Alarms',
+ 'Sem despertadores':'No alarms','Toca em + para criar um':'Tap + to create one','Para tocar som, no Termux: ':'For sound, in Termux: ',
+ 'Editar':'Edit','Novo despertador':'New alarm','Apagar':'Delete','Guardar':'Save','Cancelar':'Cancel',
+ 'Sem ligação ao painel':'No connection to the dashboard','Despertador das ':'Alarm · ','Adiar ':'Snooze ','Adiar':'Snooze',
+ 'Despertador':'Alarm','Parar':'Stop','Adiado · toca às ':'Snoozed · rings at ',
+ 'Definições':'Settings','A carregar…':'Loading…','Painel':'Dashboard','Atualizar os dados':'Refresh data',
+ 'Calendário, tempo e GitHub':'Calendar, weather and GitHub','Agora':'Now','Repositório':'Repository',
+ 'No GitHub, onde procurar versões novas':'On GitHub, where to look for new versions','utilizador/nome':'user/name',
+ 'Versão instalada':'Installed version','Atualizações':'Updates',
+ 'Escreve o repositório em baixo para o painel ver se há versões novas':'Enter the repository below so the dashboard can check for new versions',
+ 'A atualizar…':'Updating…','O painel reinicia-se sozinho dentro de segundos':'The dashboard restarts by itself in a few seconds',
+ 'Há uma versão nova':'A new version is available','Atualizar':'Update','Não consegui ver se há versões novas':'Couldn’t check for new versions',
+ 'Tentar':'Retry','Tens a versão mais recente':'You’re up to date','Pelo GitHub':'From GitHub','Procurar':'Check',
+ 'Botões':'Buttons','Escondido':'Hidden','Computador':'Computer','Ecrã':'Screen','Apagar à noite':'Off at night',
+ 'Se o PC estiver desligado':'While the PC is off','Das':'From','Até às':'Until','Apagar de dia':'Off during the day',
+ 'Esperar':'Wait','Depois de o PC desligar':'After the PC turns off','Brilho':'Brightness','Automático de dia':'Automatic during the day',
+ 'Brilho de dia':'Daytime brightness','Baixar ao fim do dia':'Lower in the evening',
+ 'Desce aos poucos até ao brilho da noite':'Fades gradually to the night brightness','A partir das':'Starting at',
+ 'Brilho da noite':'Night brightness','Demora a descer':'Fade time','Placa de rede':'Network card','MAC, para o ligar':'MAC, to turn it on',
+ 'Verificar a cada':'Check every','Tempo':'Weather','Localidade':'Location','Ex.: Porto':'E.g. Porto','Atualizar a cada':'Refresh every',
+ 'Calendário':'Calendar','Calendário ':'Calendar ','Juntar outro':'Add another','Ligar o Google Calendar':'Connect Google Calendar',
+ 'O endereço é secreto: ':'The address is secret: ','Meses que se podem ver':'Months you can browse','Ler a cada':'Read every',
+ 'Utilizador':'User','sim':'yes','não':'no','Futebol':'Football',' competição':' competition',' competições':' competitions',
+ 'Juntar equipa':'Add team','Em jogo, ver a cada':'During a match, check every','Calar ao fim de':'Silence after','Equipa':'Team',
+ 'Nova equipa':'New team','Nome':'Name','Número na ESPN':'ESPN number','No endereço da equipa (…/id/437/…)':'In the team’s address (…/id/437/…)',
+ 'Competições':'Competitions','Ex.: Benfica':'E.g. Benfica','Ex.: 437':'E.g. 437','Guardado':'Saved','A guardar…':'Saving…',
+ 'Não consegui guardar':'Couldn’t save','Atualizado':'Refreshed','o_teu_utilizador':'your_username','Língua':'Language',
+ 'Proteção do ecrã':'Screen protection','Mexe tudo 1 ou 2 píxeis de vez em quando':'Shifts everything 1–2 pixels now and then',
+ 'No Termux: <code>python painel.py ':'In Termux: <code>python painel.py ','Sem ligação ao Google: ':'No connection to Google: ',
+ 'Nascer e pôr do sol':'Sunrise and sunset','Adiado · toca às ':'Snoozed · rings at ','Vento até ':'Wind up to ','Sol ':'Sun ','Vento ':'Wind ',
+ /* mensagens do servidor */
+ 'Hora inválida.':'Invalid time.','Endereço físico inválido (ex.: AA:BB:CC:DD:EE:FF).':'Invalid physical address (e.g. AA:BB:CC:DD:EE:FF).',
+ 'Isso não parece um utilizador do GitHub.':'That doesn’t look like a GitHub user.','Escreve o repositório assim: utilizador/nome':'Write the repository like this: user/name',
+ 'Lista de botões inválida.':'Invalid button list.','Cada equipa precisa de um nome e do número da ESPN.':'Each team needs a name and its ESPN number.',
+ 'No máximo 6 equipas.':'At most 6 teams.','Valor inválido.':'Invalid value.','Já tens 20 despertadores.':'You already have 20 alarms.',
+ 'Não encontrei essa localidade. Experimenta outro nome.':'Couldn’t find that place. Try another name.',
+ 'Só se pode mudar no próprio telemóvel.':'Can only be changed on the phone itself.','Hora inválida':'Invalid time'};
+function tr(s){if(L!=='en'||s==null)return s;if(EN[s]!=null)return EN[s];
+  var PRE='Escolhe pelo menos uma competição para ';if(s.indexOf(PRE)===0)return 'Choose at least one competition for '+s.slice(PRE.length);
+  return s;}
+function dataLonga(d){return L==='en'?d.getDate()+' '+ML[d.getMonth()]:d.getDate()+' de '+ML[d.getMonth()];}
+if(L==='en'){DS=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];DC=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  MS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  ML=['January','February','March','April','May','June','July','August','September','October','November','December'];
+  document.documentElement.lang='en';}
 function d0(d){return new Date(d.getFullYear(),d.getMonth(),d.getDate());}
 function mais(d,n){return new Date(d.getFullYear(),d.getMonth(),d.getDate()+n);}
 function inicioMes(d){return new Date(d.getFullYear(),d.getMonth(),1);}
@@ -2493,11 +2723,11 @@ function dloc(s){var p=s.split('-');return new Date(+p[0],+p[1]-1,+p[2]);}
 function chave(d){return d.getFullYear()+'-'+p2(d.getMonth()+1)+'-'+p2(d.getDate());}
 function hm(d){return p2(d.getHours())+':'+p2(d.getMinutes());}
 function difDias(a,b){return Math.round((d0(a)-d0(b))/864e5);}
-function rotulo(d){var x=difDias(d,new Date());if(x===0)return 'Hoje';if(x===1)return 'Amanhã';
+function rotulo(d){var x=difDias(d,new Date());if(x===0)return tr('Hoje');if(x===1)return tr('Amanhã');
   return DS[d.getDay()]+', '+d.getDate()+' '+MS[d.getMonth()];}
-function rotuloDia(d){var x=difDias(d,new Date());if(x===0)return 'Hoje';if(x===1)return 'Amanhã';if(x===-1)return 'Ontem';
-  return DS[d.getDay()]+', '+d.getDate()+' de '+ML[d.getMonth()];}
-function falta(ms){var m=Math.round(ms/6e4);return m<1?'a começar':(m<60?m+' min':Math.floor(m/60)+' h');}
+function rotuloDia(d){var x=difDias(d,new Date());if(x===0)return tr('Hoje');if(x===1)return tr('Amanhã');if(x===-1)return tr('Ontem');
+  return DS[d.getDay()]+', '+dataLonga(d);}
+function falta(ms){var m=Math.round(ms/6e4);return m<1?tr('a começar'):(m<60?m+' min':Math.floor(m/60)+' h');}
 function mostra(el,sim){el.classList.toggle('v',!sim);}
 function paisagem(){return innerWidth>=innerHeight;}
 
@@ -2551,15 +2781,20 @@ function relogio(){var d=new Date(),h=hm(d);
   if(S.toque&&Date.now()-S.toque>60000&&!preso){S.toque=0;  /* 1 minuto sem toques: volta ao inicio */
     if(S.sel||S.vista||(S.mes&&+S.mes!==+inicioMes(d))){voltar();}}
   if(h===S.min)return;
-  S.min=h;$('#hh').textContent=p2(d.getHours());$('#mm').textContent=p2(d.getMinutes());$('#tqh').textContent=h;
+  S.min=h;deslocar();$('#hh').textContent=p2(d.getHours());$('#mm').textContent=p2(d.getMinutes());$('#tqh').textContent=h;
   var k=chave(d);
-  if(k!==S.dia){S.dia=k;$('#dsem').textContent=DS[d.getDay()];$('#ddia').textContent=d.getDate()+' de '+ML[d.getMonth()];
+  if(k!==S.dia){S.dia=k;$('#dsem').textContent=DS[d.getDay()];$('#ddia').textContent=dataLonga(d);
     S.mes=null;desenharMes();}
   desenharAgenda();if(S.vista==='alarme'&&!S.alEd)desenharVista();}
 
+/* ================= protecao do ecra: o conteudo muda 1 ou 2 pixeis de 3 em 3 minutos ================= */
+var DESL=[[0,0],[1,0],[1,1],[0,1],[-1,1],[-1,0],[-1,-1],[0,-1],[1,-1],[2,0],[2,2],[0,2],[-2,2],[-2,0],[-2,-2],[0,-2],[2,-2]];
+function deslocar(){var p=S.protecao===false?[0,0]:DESL[Math.floor(Date.now()/18e4)%DESL.length],k=p.join();
+  if(k===S.desl)return;S.desl=k;$('#app').style.transform=k==='0,0'?'':'translate('+p[0]+'px,'+p[1]+'px)';}
+
 /* ================= tempo ================= */
-function desenharTempo(t){var k=JSON.stringify(t||null);if(k===S.tempo)return;S.tempo=k;
-  var el=$('#tempo');mostra(el,!!t);
+function desenharTempo(t){var k=JSON.stringify(t||null);if(k===S.tempo)return;S.tempo=k;S.tempoD=t||null;
+  var el=$('#tempo');mostra(el,!!t);if(S.vista==='tempo')desenharAgenda();
   if(t){el.innerHTML=iconeTempo(t.codigo,t.dia)+Math.round(t.temp)+'°';el.title=t.desc||'';}
   ajustarRelogio();}
 
@@ -2568,17 +2803,36 @@ function pcLigado(p){return !!(p&&p.ligado===true);}
 function desenharPC(p){var k=JSON.stringify(p);if(k===S.pc)return;
   if(S.pcp&&S.pcp.a_ligar&&pcLigado(p)&&S.vista==='pc')S.toque=Date.now();   /* acabou de ligar: deixa ver mais 1 min */
   S.pc=k;S.pcp=p;if(S.vista==='pc')desenharAgenda();}
-function linhaPC(){var p=S.pcp||{},v=p.visto?new Date(p.visto):null,vt=v?'visto às '+hm(v):'',dd;
+function linhaHoras(x,i){var d=dloc(x.d),agora=new Date(),h='',hoje=i===0;   /* algumas horas do dia escolhido */
+  var nome=i===0?tr('Hoje'):(i===1?tr('Amanhã'):DS[d.getDay()]+', '+d.getDate()+' '+MS[d.getMonth()]);
+  x.horas.forEach(function(y){var passou=hoje&&y.h+3<=agora.getHours();
+    h+='<div class="pd'+(passou?' passou':'')+'"><span class="pdd">'+p2(y.h)+(L==='en'?':00':'h')+'</span>'+iconeTempo(y.cod,y.dia)
+      +'<b>'+y.t+'°</b><span class="pch">'+(y.chuva!=null&&y.chuva>=20?y.chuva+'%':'')+'</span></div>';});
+  var r=rodapeDia(x);
+  return '<div class="it prev horas'+(r?' rod':'')+'" data-prevvolta="1"><div class="phc"><b>'+esc(nome)+' · '+x.max+'° / '+x.min+'°</b>'
+    +'<span>'+tr('‹ 7 dias')+'</span></div><div class="phl">'+h+'</div>'+r+'</div>';}
+function rodapeDia(x){var p=[];   /* nascer e por do sol, UV e vento (vem no mesmo pedido do tempo) */
+  if(x.sol&&x.sol[0]&&x.sol[1])p.push(tr('Sol ')+x.sol[0]+' – '+x.sol[1]);
+  if(x.uv!=null)p.push('UV '+x.uv);if(x.vento!=null)p.push(tr('Vento ')+x.vento+' km/h');
+  return p.length?'<div class="phr">'+p.join(' · ')+'</div>':'';}
+function linhaPrevisao(){var t=S.tempoD||{},ds=t.dias||[],h='';   /* no lugar dos proximos eventos (volta a tocar no tempo, ou espera 1 min) */
+  if(!ds.length)return msgLinha('',tr('Sem previsão'),tr('Ainda não há previsão para os próximos dias.'));
+  if(S.prevDia!=null&&ds[S.prevDia]&&(ds[S.prevDia].horas||[]).length)return linhaHoras(ds[S.prevDia],S.prevDia);
+  ds.forEach(function(x,i){var d=dloc(x.d),nm=i===0?tr('Hoje'):DC[d.getDay()].charAt(0).toUpperCase()+DC[d.getDay()].slice(1);
+    h+='<div class="pd'+(i===0?' hj':'')+'" data-pd="'+i+'" title="'+esc(d.getDate()+' '+MS[d.getMonth()])+'"><span class="pdd">'+nm+'</span>'+iconeTempo(x.cod,true)
+      +'<b>'+x.max+'°</b><small>'+x.min+'°</small><span class="pch">'+(x.chuva!=null&&x.chuva>=20?x.chuva+'%':'')+'</span></div>';});
+  return '<div class="it prev">'+h+'</div>';}
+function linhaPC(){var p=S.pcp||{},v=p.visto?new Date(p.visto):null,vt=v?tr('visto às ')+hm(v):'',dd;
   /* o computador fica no lugar dos proximos eventos (volta a tocar no botao, ou espera 1 min) */
   var linha=function(cls,tit,sub,dir){return '<div class="it pcl"><div class="pci '+cls+'">'+svg(24,P_PC)+'</div>'
     +'<div class="tx"><b>'+tit+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</div>'+(dir||'')+'</div>';};
-  if(S.pcErro)return linha('','Não consegui ligar',esc(S.pcErro));
-  if(p.a_ligar)return linha('anda','A ligar…','Pode demorar até um minuto');
-  if(p.ligado===true){dd=p.desde?new Date(p.desde):null;return linha('lig','Ligado',dd?'Desde as '+hm(dd)+(vt?' · '+vt:''):vt.charAt(0).toUpperCase()+vt.slice(1));}
-  if(p.ligado==null&&!p.sem_rede)return linha('','A procurar…','');
-  var t=p.sem_rede?'Sem rede':'Desligado',sb=p.sem_rede?'Não consigo ver o PC na rede':vt.charAt(0).toUpperCase()+vt.slice(1);
-  if(p.pode_ligar)return linha('',t,sb,'<button class="bton pri" data-ligar="1">'+ICO_LIGAR+'Ligar</button>');
-  return linha('',t,'Para o ligares daqui: <code>python painel.py --ligar &lt;MAC&gt;</code>');}
+  if(S.pcErro)return linha('',tr('Não consegui ligar'),esc(S.pcErro));
+  if(p.a_ligar)return linha('anda',tr('A ligar…'),tr('Pode demorar até um minuto'));
+  if(p.ligado===true){dd=p.desde?new Date(p.desde):null;return linha('lig',tr('Ligado'),dd?tr('Desde as ')+hm(dd)+(vt?' · '+vt:''):vt.charAt(0).toUpperCase()+vt.slice(1));}
+  if(p.ligado==null&&!p.sem_rede)return linha('',tr('A procurar…'),'');
+  var t=p.sem_rede?tr('Sem rede'):tr('Desligado'),sb=p.sem_rede?tr('Não consigo ver o PC na rede'):vt.charAt(0).toUpperCase()+vt.slice(1);
+  if(p.pode_ligar)return linha('',t,sb,'<button class="bton pri" data-ligar="1">'+ICO_LIGAR+tr('Ligar')+'</button>');
+  return linha('',t,tr('Para o ligares daqui: <code>python painel.py --ligar &lt;MAC&gt;</code>'));}
 
 /* ================= futebol ================= */
 function jogoDoMomento(){var js=(S.fut&&S.fut.jogos)||[],i;          /* em direto > o proximo de hoje > o ultimo */
@@ -2588,11 +2842,11 @@ function jogoDoMomento(){var js=(S.fut&&S.fut.jogos)||[],i;          /* em diret
 function desenharJogo(f){if(f)S.fut=f;var el=$('#jogo'),j=jogoDoMomento(),ver=!!j;
   document.body.classList.toggle('comjogo',ver);
   if(ver){var nos=function(t){return t.id===j.seguida?' nos':'';},meio,sub,d;
-    if(j.estado==='pre'){d=new Date(j.inicio);meio='<span class="js hora">'+(j.hora_certa?hm(d):'Hoje')+'</span>';
-      sub=(j.hora_certa?'Hoje':'Hoje, hora por confirmar')+' · '+esc(j.liga);}
+    if(j.estado==='pre'){d=new Date(j.inicio);meio='<span class="js hora">'+(j.hora_certa?hm(d):tr('Hoje'))+'</span>';
+      sub=(j.hora_certa?tr('Hoje'):tr('Hoje, hora por confirmar'))+' · '+esc(j.liga);}
     else{meio='<span class="js">'+j.casa.golos+' – '+j.fora.golos+'</span>';
-      sub=j.estado==='in'?(j.golo?'<span class="jgolo">GOLO'+(j.golo_nosso?'!':'')+'</span>':'<i class="jvivo"></i>')
-        +'<b>'+esc(j.fase||j.relogio)+'</b>&nbsp;· '+esc(j.liga):esc(j.fase||'Terminou')+' · '+esc(j.liga);}
+      sub=j.estado==='in'?(j.golo?'<span class="jgolo">'+tr('GOLO')+(j.golo_nosso?'!':'')+'</span>':'<i class="jvivo"></i>')
+        +'<b>'+esc(j.fase||j.relogio)+'</b>&nbsp;· '+esc(j.liga):esc(j.fase||tr('Terminou'))+' · '+esc(j.liga);}
     el.className='it jogo'+(j.estado==='in'&&j.golo?' golo':'');
     el.innerHTML='<div class="jl"><span class="je c'+nos(j.casa)+'">'+esc(j.casa.nome)+'</span>'+meio
       +'<span class="je'+nos(j.fora)+'">'+esc(j.fora.nome)+'</span></div><div class="jsub">'+sub+'</div>';}
@@ -2603,7 +2857,7 @@ function jogoAtivo(){var js=(S.fut&&S.fut.jogos)||[],i,a=Date.now();
 var aEsperarJogo=false;
 function vigiarJogo(){       /* durante o jogo a pagina fica a espera do painel: o golo aparece logo que ele o sabe */
   if(aEsperarJogo||!jogoAtivo()||document.hidden)return;aEsperarJogo=true;
-  fetch('/api/futebol?rev='+(S.fut?S.fut.rev:-1)).then(function(r){return r.json();})
+  pedir('/api/futebol?rev='+(S.fut?S.fut.rev:-1),45000)
     .then(function(f){aEsperarJogo=false;desenharJogo(f);})
     .catch(function(){aEsperarJogo=false;setTimeout(vigiarJogo,5000);});}
 
@@ -2623,16 +2877,16 @@ function ghNumeros(){var ds=S.ghDias,idx={},i,comN=true,tot=S.gh?S.gh.total:null
   if(tot==null&&comN){tot=0;for(i=0;i<ds.length;i++)tot+=ds[i].n;}
   d=new Date();d.setHours(0,0,0,0);if(!ghAtivo(idx[chave(d)]))d.setDate(d.getDate()-1);   /* hoje ainda pode vir */
   while(seq<400&&ghAtivo(idx[chave(d)])){seq++;d.setDate(d.getDate()-1);}
-  if(tot!=null)h+=caixa(tot,'no último ano');
-  h+=caixa(seq,seq===1?'dia seguido':'dias seguidos');
+  if(tot!=null)h+=caixa(tot,tr('no último ano'));
+  h+=caixa(seq,seq===1?tr('dia seguido'):tr('dias seguidos'));
   if(comN){d=new Date();d.setHours(0,0,0,0);n=0;k=(d.getDay()+6)%7;
     for(i=0;i<=k;i++){if(idx[chave(d)])n+=idx[chave(d)].n;d.setDate(d.getDate()-1);}
-    h+=caixa(n,'esta semana');}
+    h+=caixa(n,tr('esta semana'));}
   return h;}
 function vistaGitHub(){var g=S.gh||{};
-  if(!g.configurado)return painelAberto('GitHub','<div class="pc"><div class="pce">Falta o utilizador</div><div class="qmsg">No Termux corre<br><code>python painel.py --github o_teu_utilizador</code></div></div>');
-  if(!S.ghDias.length)return painelAberto('GitHub',g.ok===false?'<div class="pc"><div class="pce">Não consegui ler o GitHub</div><div class="pcs">'+esc(g.erro||'')+'</div></div>'
-    :'<div class="pc"><div class="pcs">A carregar o GitHub…</div></div>');
+  if(!g.configurado)return painelAberto('GitHub','<div class="pc"><div class="pce">'+tr('Falta o utilizador')+'</div><div class="qmsg">'+tr('No Termux corre')+'<br><code>python painel.py --github o_teu_utilizador</code></div></div>');
+  if(!S.ghDias.length)return painelAberto('GitHub',g.ok===false?'<div class="pc"><div class="pce">'+tr('Não consegui ler o GitHub')+'</div><div class="pcs">'+esc(g.erro||'')+'</div></div>'
+    :'<div class="pc"><div class="pcs">'+tr('A carregar o GitHub…')+'</div></div>');
   painelAberto('GitHub','<div class="ghw"><div class="ghc" id="ghc"><div class="ghm" id="ghm"></div><div class="ghg" id="ghg"></div></div><div class="ghst" id="ghst"></div></div>');
   var C=$('#vista .vcorpo'),gr=$('#ghg'),st=$('#ghst'),gap=3;
   st.innerHTML=ghNumeros();
@@ -2655,7 +2909,7 @@ function vistaGitHub(){var g=S.gh||{};
 function dicaGitHub(k){var x=null,i,d=dloc(k);for(i=0;i<S.ghDias.length;i++)if(S.ghDias[i].d===k)x=S.ghDias[i];
   var vt=$('#vista .vt'),vl=$('#vista .vl');if(!vt||!vl)return;   /* no titulo fica o dia; ao lado, quantas contribuicoes */
   vt.textContent=d.getDate()+' '+MS[d.getMonth()];
-  vl.textContent=x&&x.n!=null?(x.n?x.n+(x.n===1?' contribuição':' contribuições'):'Nenhuma contribuição'):'—';
+  vl.textContent=x&&x.n!=null?(x.n?x.n+(x.n===1?tr(' contribuição'):tr(' contribuições')):tr('Nenhuma contribuição')):'—';
   clearTimeout(S.ghDica);S.ghDica=setTimeout(function(){var a=$('#vista .vt'),b=$('#vista .vl');
     if(a&&S.vista==='github')a.textContent='GitHub';if(b&&S.vista==='github')b.textContent='';},4000);}
 
@@ -2677,7 +2931,7 @@ function proximos(agora,n){var hoje=d0(agora),r=[];   /* por dia; no mesmo dia, 
   r.sort(function(a,b){return (a.k-b.k)||((a.x.todo?1:0)-(b.x.todo?1:0))||(a.x.i-b.x.i);});
   return r.slice(0,n);}
 function horario(x,dia){var fimDia=mais(dia,1);
-  if(x.todo){var ult=mais(x.f,-1);return ult>dia?'Até '+DC[ult.getDay()]+', '+ult.getDate()+' '+MS[ult.getMonth()]:'Todo o dia';}
+  if(x.todo){var ult=mais(x.f,-1);return ult>dia?tr('Até ')+DC[ult.getDay()]+', '+ult.getDate()+' '+MS[ult.getMonth()]:tr('Todo o dia');}
   var a=x.i<dia?'…':hm(x.i);if(x.z)return a;
   return a+' – '+(x.f<=fimDia?hm(x.f):DC[x.f.getDay()]+' '+hm(x.f));}
 
@@ -2686,9 +2940,9 @@ function linhaEv(x,sub,fx,cls,k){
   return '<div class="it ev'+(cls||'')+'"'+(k?' data-k="'+k+'"':'')+'><i class="cor" style="background:'+esc(x.c)+'"></i>'
     +'<div class="tx"><b>'+esc(x.t)+'</b><small>'+esc(sub)+'</small></div>'+(fx?'<span class="fx">'+esc(fx)+'</span>':'')+'</div>';}
 function proximaLinha(x,k,agora){var hoje=difDias(k,agora)===0,sub,fx='',cls='',f;
-  if(aDecorrer(x,agora)){f=falta(x.f-agora);sub='Agora · até '+hm(x.f);fx=f==='a começar'?'a terminar':'faltam '+f;cls=' agora';}
+  if(aDecorrer(x,agora)){f=falta(x.f-agora);sub=tr('Agora · até ')+hm(x.f);fx=f===tr('a começar')?tr('a terminar'):(L==='en'?f+' left':'faltam '+f);cls=' agora';}
   else{sub=(hoje?'':rotulo(k)+' · ')+horario(x,k);
-    if(hoje&&!x.todo){f=falta(x.i-agora);fx=f==='a começar'?f:'em '+f;}}
+    if(hoje&&!x.todo){f=falta(x.i-agora);fx=f===tr('a começar')?f:tr('em ')+f;}}
   return linhaEv(x,sub+(x.l?' · '+x.l:''),fx,cls,chave(k));}
 function msgLinha(cls,tit,msg){return '<div class="it msg'+(cls?' '+cls:'')+'"><b>'+esc(tit)+'</b>'+(msg?'<div class="qmsg">'+msg+'</div>':'')+'</div>';}
 function cantos(box){var its=box.querySelectorAll('.it'),vis=[],i;   /* lista em blocos: so o primeiro e o ultimo bem redondos */
@@ -2696,24 +2950,25 @@ function cantos(box){var its=box.querySelectorAll('.it'),vis=[],i;   /* lista em
   if(vis.length){vis[0].classList.add('pri');vis[vis.length-1].classList.add('ult');}}
 function desenharAgenda(){var c=S.cal,agora=new Date(),h='',A=$('#agenda');
   if(S.vista==='pc'){$('#evs').innerHTML=linhaPC();A.removeAttribute('data-dia');return encaixarAgenda();}
-  if(S.sel){var dia=dloc(S.sel),l=S.idx[S.sel]||[],r=difDias(dia,agora)===-1?'Ontem':rotulo(dia);
+  if(S.vista==='tempo'){$('#evs').innerHTML=linhaPrevisao();A.removeAttribute('data-dia');return encaixarAgenda();}
+  if(S.sel){var dia=dloc(S.sel),l=S.idx[S.sel]||[],r=difDias(dia,agora)===-1?tr('Ontem'):rotulo(dia);
     /* dia escolhido no calendario: os eventos desse dia no lugar dos proximos (volta a tocar no dia, ou espera 1 min) */
-    if(!l.length)h=msgLinha('','Sem eventos',esc(rotuloDia(dia)));
+    if(!l.length)h=msgLinha('',tr('Sem eventos'),esc(rotuloDia(dia)));
     l.forEach(function(x){var ag=aDecorrer(x,agora);
-      h+=linhaEv(x,r+' · '+horario(x,dia)+(x.l?' · '+x.l:''),ag?'agora':'',ag?' agora':(acabou(x,agora)?' passou':''));});
+      h+=linhaEv(x,r+' · '+horario(x,dia)+(x.l?' · '+x.l:''),ag?tr('agora'):'',ag?' agora':(acabou(x,agora)?' passou':''));});
     if(A.getAttribute('data-dia')!==S.sel)A.scrollTop=0;A.setAttribute('data-dia',S.sel);
     $('#evs').innerHTML=h;return encaixarAgenda();}
   A.removeAttribute('data-dia');
   if(!c)h='';
-  else if(!c.configurado)h=msgLinha('','Liga o Google Calendar','No Termux: <code>python painel.py --calendario</code>');
-  else if(!S.evs.length&&c.ok===false&&!c.t)h=msgLinha('erro','Calendário indisponível',esc(c.erro||''));
-  else if(!S.evs.length&&c.ok===null)h=msgLinha('','A ler o calendário…');
+  else if(!c.configurado)h=msgLinha('',tr('Liga o Google Calendar'),tr('No Termux: <code>python painel.py --calendario</code>'));
+  else if(!S.evs.length&&c.ok===false&&!c.t)h=msgLinha('erro',tr('Calendário indisponível'),esc(c.erro||''));
+  else if(!S.evs.length&&c.ok===null)h=msgLinha('',tr('A ler o calendário…'));
   else{var l=proximos(agora,4);
-    if(!l.length)h=msgLinha('','Agenda livre','Nada marcado nos próximos meses');
+    if(!l.length)h=msgLinha('',tr('Agenda livre'),tr('Nada marcado nos próximos meses'));
     l.forEach(function(p){h+=proximaLinha(p.x,p.k,agora);});}
   $('#evs').innerHTML=h;encaixarAgenda();}
 function encaixarAgenda(){var A=$('#agenda'),E=$('#evs');A.classList.remove('aperta','rola');
-  if(S.sel||S.vista==='pc'){if(A.scrollHeight>A.clientHeight+1)A.classList.add('rola');}     /* o dia mostra tudo: desliza se nao couber */
+  if(S.sel||S.vista==='pc'||S.vista==='tempo'){if(A.scrollHeight>A.clientHeight+1)A.classList.add('rola');}     /* o dia mostra tudo: desliza se nao couber */
   else if(paisagem()&&!emDescanso()){   /* mostra so as linhas que cabem inteiras */
     while(A.scrollHeight>A.clientHeight+1&&E.children.length>1)E.removeChild(E.lastElementChild);
     if(A.scrollHeight>A.clientHeight+1)A.classList.add(E.querySelector('.msg')?'rola':'aperta');}
@@ -2732,12 +2987,12 @@ function desenharVista(){
 function desenharQuadro(){desenharAgenda();desenharVista();}
 
 /* ================= despertadores ================= */
-var DSC=['Seg','Ter','Qua','Qui','Sex','Sáb','Dom'];       /* 0 = segunda, como no servidor */
-function diasTexto(d){if(!d.length)return 'Uma vez';if(d.length===7)return 'Todos os dias';
-  if(d.join()==='0,1,2,3,4')return 'Dias úteis';if(d.join()==='5,6')return 'Fim de semana';
+var DSC=L==='en'?['Mon','Tue','Wed','Thu','Fri','Sat','Sun']:['Seg','Ter','Qua','Qui','Sex','Sáb','Dom'];       /* 0 = segunda, como no servidor */
+function diasTexto(d){if(!d.length)return tr('Uma vez');if(d.length===7)return tr('Todos os dias');
+  if(d.join()==='0,1,2,3,4')return tr('Dias úteis');if(d.join()==='5,6')return tr('Fim de semana');
   return d.map(function(i){return DSC[i];}).join(', ');}
 function quando(t){var ms=t-Date.now();   /* "daqui a 25 min", "amanha", "segunda" */
-  return ms<864e5?'daqui a '+daqui(ms):(difDias(t,new Date())===1?'amanhã':DS[t.getDay()].toLowerCase());}
+  return ms<864e5?tr('daqui a ')+daqui(ms):(difDias(t,new Date())===1?tr('amanhã'):(L==='en'?DS[t.getDay()]:DS[t.getDay()].toLowerCase()));}
 function daqui(ms){var t=Math.max(1,Math.round(ms/6e4)),h=Math.floor(t/60),m=t%60;
   return h?h+' h'+(m?' '+m+' min':''):m+' min';}
 function desenharAlarmes(a){var k=JSON.stringify(a||null);if(k===S.alK)return;S.alK=k;S.al=a||null;a=S.al||{};
@@ -2745,44 +3000,44 @@ function desenharAlarmes(a){var k=JSON.stringify(a||null);if(k===S.alK)return;S.
   if(perto)px.innerHTML=svg(18,P_AL)+hm(new Date(a.prox));
   $('#bal').classList.toggle('ativo',S.vista==='alarme');
   mostra($('#toque'),!!a.a_tocar);bipes(!!a.a_tocar&&!a.som);
-  if(a.a_tocar){$('#tqh').textContent=hm(new Date());$('#tqs').textContent='Despertador das '+a.a_tocar.hora;
-    $('#tqa').textContent='Adiar '+(a.soneca_min||5)+' min';}
+  if(a.a_tocar){$('#tqh').textContent=hm(new Date());$('#tqs').textContent=tr('Despertador das ')+a.a_tocar.hora;
+    $('#tqa').textContent=tr('Adiar ')+(a.soneca_min||5)+' min';}
   clearTimeout(S.alT);                                     /* a hora certa a pagina pergunta logo (o som vem do Termux) */
   if(a.prox){var ms=a.prox-Date.now()+1200;if(ms>0&&ms<864e5)S.alT=setTimeout(function(){atualizar();setTimeout(atualizar,3000);},ms);}
   if(S.vista==='alarme'&&!S.alEd)desenharVista();}
 function vistaAlarmes(){var a=S.al||{lista:[]},h='',agora=Date.now();
-  if(a.soneca)h+='<div class="al son"><div class="alh"><b>Adiado · toca às '+hm(new Date(a.soneca.t))+'</b></div>'
-    +'<button class="btxt" data-semsoneca="1">Cancelar</button></div>';
+  if(a.soneca)h+='<div class="al son"><div class="alh"><b>'+tr('Adiado · toca às ')+hm(new Date(a.soneca.t))+'</b></div>'
+    +'<button class="btxt" data-semsoneca="1">'+tr('Cancelar')+'</button></div>';
   a.lista.forEach(function(x){var sub=diasTexto(x.dias);
     if(x.ativo&&x.prox&&x.prox===a.prox&&!a.soneca)sub+=' · '+quando(new Date(x.prox));   /* o proximo a tocar */
-    else if(x.ativo&&x.prox&&!x.dias.length)sub+=' · '+rotulo(new Date(x.prox)).toLowerCase();
+    else if(x.ativo&&x.prox&&!x.dias.length)sub+=' · '+(L==='en'?rotulo(new Date(x.prox)):rotulo(new Date(x.prox)).toLowerCase());
     h+='<div class="al'+(x.ativo?'':' off')+'" data-al="'+esc(x.id)+'"><div class="alh"><b>'+p2(x.h)+':'+p2(x.m)+'</b><small>'+esc(sub)+'</small></div>'
       +'<button class="sw'+(x.ativo?' on':'')+'" data-sw="'+esc(x.id)+'" aria-label="Ligar ou desligar"><i></i></button></div>';});
-  if(!a.lista.length&&!a.soneca)h='<div class="pc"><div class="pci">'+svg(38,P_AL)+'</div><div class="pce">Sem despertadores</div>'
-    +'<div class="pcs">Toca em + para criar um</div></div>';
-  if(a.lista.length&&a.som===false)h+='<div class="qmsg" style="padding:6px 4px">Para tocar som, no Termux: <code>pkg install play-audio</code></div>';
-  painelAberto('Despertadores',a.lista.length||a.soneca?'<div class="alista">'+h+'</div>':h,'',
+  if(!a.lista.length&&!a.soneca)h='<div class="pc"><div class="pci">'+svg(38,P_AL)+'</div><div class="pce">'+tr('Sem despertadores')+'</div>'
+    +'<div class="pcs">'+tr('Toca em + para criar um')+'</div></div>';
+  if(a.lista.length&&a.som===false)h+='<div class="qmsg" style="padding:6px 4px">'+tr('Para tocar som, no Termux: ')+'<code>pkg install play-audio</code></div>';
+  painelAberto(tr('Despertadores'),a.lista.length||a.soneca?'<div class="alista">'+h+'</div>':h,'',
     '<button class="vbt" data-novo="1" aria-label="Novo despertador">'+ICO_MAIS+'</button>');
-  var L=$('#vista .alista');if(L){var r=L.querySelectorAll('.al'),i;for(i=0;i<r.length;i++){r[i].classList.toggle('pri',i===0);r[i].classList.toggle('ult',i===r.length-1);}}}
+  var LS=$('#vista .alista');if(LS){var r=LS.querySelectorAll('.al'),i;for(i=0;i<r.length;i++){r[i].classList.toggle('pri',i===0);r[i].classList.toggle('ult',i===r.length-1);}}}
 function proxLocal(f){var a=new Date(),i,x;
   for(i=0;i<8;i++){x=new Date(a.getFullYear(),a.getMonth(),a.getDate()+i,f.h,f.m);
     if(x>a&&(!f.dias.length||f.dias.indexOf((x.getDay()+6)%7)>=0))return x;}
   return null;}
 function vistaEditor(){var f=S.alEd,i,d='';
-  for(i=0;i<7;i++)d+='<button class="dia" data-dia="'+i+'">'+'STQQSSD'.charAt(i)+'</button>';
-  painelAberto(f.id?'Editar':'Novo despertador','<div class="alf"><div class="sel2">'
+  for(i=0;i<7;i++)d+='<button class="dia" data-dia="'+i+'">'+(L==='en'?'MTWTFSS':'STQQSSD').charAt(i)+'</button>';
+  painelAberto(f.id?tr('Editar'):tr('Novo despertador'),'<div class="alf"><div class="sel2">'
     +'<div class="col"><button class="st" data-st="h,1" aria-label="Mais uma hora">'+ICO_CIMA+'</button><span id="fh" class="num"></span>'
     +'<button class="st" data-st="h,-1" aria-label="Menos uma hora">'+ICO_BAIXO+'</button></div><span class="dp">:</span>'
     +'<div class="col"><button class="st" data-st="m,1" aria-label="Mais um minuto">'+ICO_CIMA+'</button><span id="fm" class="num"></span>'
     +'<button class="st" data-st="m,-1" aria-label="Menos um minuto">'+ICO_BAIXO+'</button></div></div>'
     +'<div id="afalta" class="afalta"></div><div class="dias">'+d+'</div>'
-    +'<div class="acoes">'+(f.id?'<button class="btxt" data-apagar="1">Apagar</button>':'')
-    +'<button class="bfil" data-guardar="1">Guardar</button></div></div>');
+    +'<div class="acoes">'+(f.id?'<button class="btxt" data-apagar="1">'+tr('Apagar')+'</button>':'')
+    +'<button class="bfil" data-guardar="1">'+tr('Guardar')+'</button></div></div>');
   formAlarme();}
 function formAlarme(){var f=S.alEd,b=document.querySelectorAll('#vista .dia'),i,x;if(!f||!$('#fh'))return;
   $('#fh').textContent=p2(f.h);$('#fm').textContent=p2(f.m);
   for(i=0;i<b.length;i++)b[i].classList.toggle('on',f.dias.indexOf(i)>=0);
-  x=proxLocal(f);$('#afalta').textContent=(f.dias.length?diasTexto(f.dias)+' · ':'')+(x?'toca '+quando(x):'');}
+  x=proxLocal(f);$('#afalta').textContent=(f.dias.length?diasTexto(f.dias)+' · ':'')+(x?tr('toca ')+quando(x):'');}
 function passo(c,d){var f=S.alEd;if(!f)return;tocou();
   if(c==='h')f.h=(f.h+d+24)%24;else f.m=(f.m+d+60)%60;formAlarme();}
 var rep=0;
@@ -2794,7 +3049,7 @@ $('#vista').addEventListener('pointerdown',function(e){var b=e.target.closest?e.
 function pedirAlarme(url,dados){tocou();
   return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(dados||{})})
     .then(function(r){return r.json();}).then(function(r){if(r.alarmes){S.alK='';desenharAlarmes(r.alarmes);}return r;})
-    .catch(function(){return {ok:false,erro:'Sem ligação ao painel'};});}
+    .catch(function(){return {ok:false,erro:tr('Sem ligação ao painel')};});}
 function cliqueAlarmes(e){var t=function(s){return e.target.closest(s);},b;
   if(t('[data-novo]')){S.alEd={id:'',h:7,m:30,dias:[],ativo:true};desenharVista();return true;}
   if((b=t('[data-sw]'))){var id=b.getAttribute('data-sw'),x=null;(S.al.lista||[]).forEach(function(y){if(y.id===id)x=y;});
@@ -2805,7 +3060,7 @@ function cliqueAlarmes(e){var t=function(s){return e.target.closest(s);},b;
   if((b=t('[data-dia]'))){var i=+b.getAttribute('data-dia'),f=S.alEd,j=f.dias.indexOf(i);
     if(j>=0)f.dias.splice(j,1);else{f.dias.push(i);f.dias.sort();}tocou();formAlarme();return true;}
   if(t('[data-guardar]')){pedirAlarme('/api/alarmes',S.alEd).then(function(r){
-    if(r.ok){S.alEd=null;desenharVista();}else{var a=$('#afalta');if(a)a.textContent=r.erro||'Não consegui guardar';}});return true;}
+    if(r.ok){S.alEd=null;desenharVista();}else{var a=$('#afalta');if(a)a.textContent=tr(r.erro)||tr('Não consegui guardar');}});return true;}
   if(t('[data-apagar]')){var id2=S.alEd.id;S.alEd=null;pedirAlarme('/api/alarmes/apagar',{id:id2}).then(function(){desenharVista();});return true;}
   return false;}
 /* sem play-audio: a propria pagina tenta tocar (o navegador pode nao deixar sem um toque antes) */
@@ -2846,73 +3101,76 @@ function dStp(k){return '<div class="stp"><button data-num="'+k+',-1" aria-label
   +'</span><button data-num="'+k+',1" aria-label="Mais">'+ICO_MAIS2+'</button></div>';}
 function dTx(k,ph,extra){return '<input class="din" data-tx="'+k+'" value="'+esc(S.def.v[k]||'')+'" placeholder="'+esc(ph)+'" autocomplete="off" spellcheck="false"'+(extra||'')+'>';}
 var ICO_REFR=svg(18,'M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z');
-function linhaAtualizacao(){var a=S.def.atual||{},inf=(a.info||'').split('|'),hv=a.t?' · visto às '+hm(new Date(a.t)):'';
-  if(!a.modo)return dRow('Atualizações','Escreve o repositório em baixo para o painel ver se há versões novas');
-  if(a.estado==='a_procurar')return dRow('Atualizações','A procurar…');
-  if(a.estado==='a_instalar')return dRow('A atualizar…','O painel reinicia-se sozinho dentro de segundos');
-  if(a.estado==='nova')return dRow('Há uma versão nova',esc(inf[0]+(inf[1]?' · '+inf[1]:'')),
-    '<button class="bton pri" data-instalar="1">Atualizar</button>',' nova');
-  if(a.estado==='erro')return dRow('Não consegui ver se há versões novas',esc(a.erro||''),'<button class="bton" data-procurar="1">Tentar</button>');
-  return dRow(a.estado==='atual'?'Tens a versão mais recente':'Atualizações',a.estado==='atual'?'Pelo GitHub'+hv:'Pelo GitHub',
-    '<button class="bton" data-procurar="1">Procurar</button>');}
-function vistaDefinicoes(){var D=S.def,v,h='',cmd=function(c){return 'No Termux: <code>python painel.py '+c+'</code>';};
-  if(!D)return painelAberto('Definições','<div class="pc"><div class="pcs">A carregar…</div></div>');
+function linhaAtualizacao(){var a=S.def.atual||{},inf=(a.info||'').split('|'),hv=a.t?tr(' · visto às ')+hm(new Date(a.t)):'';
+  if(!a.modo)return dRow(tr('Atualizações'),tr('Escreve o repositório em baixo para o painel ver se há versões novas'));
+  if(a.estado==='a_procurar')return dRow(tr('Atualizações'),tr('A procurar…'));
+  if(a.estado==='a_instalar')return dRow(tr('A atualizar…'),tr('O painel reinicia-se sozinho dentro de segundos'));
+  if(a.estado==='nova')return dRow(tr('Há uma versão nova'),esc(inf[0]+(inf[1]?' · '+inf[1]:'')),
+    '<button class="bton pri" data-instalar="1">'+tr('Atualizar')+'</button>',' nova');
+  if(a.estado==='erro')return dRow(tr('Não consegui ver se há versões novas'),esc(a.erro||''),'<button class="bton" data-procurar="1">'+tr('Tentar')+'</button>');
+  return dRow(a.estado==='atual'?tr('Tens a versão mais recente'):tr('Atualizações'),a.estado==='atual'?tr('Pelo GitHub')+hv:tr('Pelo GitHub'),
+    '<button class="bton" data-procurar="1">'+tr('Procurar')+'</button>');}
+function vistaDefinicoes(){var D=S.def,v,h='',cmd=function(c){return tr('No Termux: <code>python painel.py ')+c+'</code>';};
+  if(!D)return painelAberto(tr('Definições'),'<div class="pc"><div class="pcs">'+tr('A carregar…')+'</div></div>');
   v=D.v;
-  h+=dSec('Painel')+'<div class="dg">'
-    +dRow('Atualizar os dados','Calendário, tempo e GitHub','<button class="bton" data-refrescar="1">'+ICO_REFR+'Agora</button>')
+  h+=dSec(tr('Painel'))+'<div class="dg">'
+    +dRow(tr('Língua'),'','<div class="seg"><button data-lingua="pt"'+(L==='pt'?' class="on"':'')+'>Português</button>'
+      +'<button data-lingua="en"'+(L==='en'?' class="on"':'')+'>English</button></div>')
+    +dRow(tr('Atualizar os dados'),tr('Calendário, tempo e GitHub'),'<button class="bton" data-refrescar="1">'+ICO_REFR+tr('Agora')+'</button>')
     +linhaAtualizacao()
-    +((D.atual||{}).modo!=='git'?dRow('Repositório','No GitHub, onde procurar versões novas',dTx('github_repo','utilizador/nome')):'')
-    +dRow('Versão instalada',esc(D.versao))+'</div>';
+    +((D.atual||{}).modo!=='git'?dRow(tr('Repositório'),tr('No GitHub, onde procurar versões novas'),dTx('github_repo',tr('utilizador/nome'))):'')
+    +dRow(tr('Versão instalada'),esc(D.versao))+'</div>';
   var lb=v.botoes,nomes={};(D.botoes_todos||[]).forEach(function(x){nomes[x.id]=x.nome;});
-  h+=dSec('Botões')+'<div class="dg">';
-  lb.forEach(function(id,i){h+=dRow(svg(20,BOT[id].p)+esc(nomes[id]),'','<div class="ord">'
+  h+=dSec(tr('Botões'))+'<div class="dg">';
+  lb.forEach(function(id,i){h+=dRow(svg(20,BOT[id].p)+esc(tr(nomes[id])),'','<div class="ord">'
     +'<button data-bmov="'+id+',-1" aria-label="Para cima"'+(i===0?' disabled':'')+'>'+svg(20,'M12 8l-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z')+'</button>'
     +'<button data-bmov="'+id+',1" aria-label="Para baixo"'+(i===lb.length-1?' disabled':'')+'>'+svg(20,'M16.59 8.59 12 13.17 7.41 8.59 6 10l6 6 6-6z')+'</button></div>'
     +dSw('b_'+id,true));});
-  (D.botoes_todos||[]).forEach(function(x){if(lb.indexOf(x.id)<0)h+=dRow(svg(20,BOT[x.id].p)+esc(x.nome),'Escondido',dSw('b_'+x.id,false));});
+  (D.botoes_todos||[]).forEach(function(x){if(lb.indexOf(x.id)<0)h+=dRow(svg(20,BOT[x.id].p)+esc(tr(x.nome)),tr('Escondido'),dSw('b_'+x.id,false));});
   h+='</div>';
-  h+=dSec('Ecrã')+'<div class="dg">'
-    +dRow('Apagar à noite','Se o PC estiver desligado',dSw('noite',!!v.noite_inicio))
-    +(v.noite_inicio?dRow('Das','',dStp('noite_inicio'))+dRow('Até às','',dStp('noite_fim')):'')
-    +dRow('Apagar de dia','Se o PC estiver desligado',dSw('dia',!!v.dia_inicio))
-    +(v.dia_inicio?dRow('Das','',dStp('dia_inicio'))+dRow('Até às','',dStp('dia_fim')):'')
-    +dRow('Esperar','Depois de o PC desligar',dStp('noite_espera_min'))+'</div>';
-  h+=dSec('Brilho')+'<div class="dg">'
-    +dRow('Automático de dia','',dSw('bauto',v.brilho_dia==='auto'))
-    +(v.brilho_dia!=='auto'?dRow('Brilho de dia','',dStp('brilho_dia')):'')
-    +dRow('Baixar ao fim do dia','Desce aos poucos até ao brilho da noite',dSw('tarde',!!v.brilho_inicio))
-    +(v.brilho_inicio?dRow('A partir das','',dStp('brilho_inicio'))+dRow('Brilho da noite','',dStp('brilho_noite'))
-      +dRow('Demora a descer','',dStp('brilho_transicao_min')):'')+'</div>';
-  h+=dSec('Computador')+'<div class="dg">'
-    +dRow('Placa de rede','MAC, para o ligar',dTx('pc_mac','AA:BB:CC:DD:EE:FF'))
-    +dRow('Verificar a cada','IP: '+esc(D.pc_ip||'—'),dStp('pc_verificar_min'))+'</div>';
-  h+=dSec('Tempo')+'<div class="dg">'
-    +dRow('Localidade','',dTx('tempo','Ex.: Porto'))+dRow('Atualizar a cada','',dStp('tempo_min'))+'</div>';
-  h+=dSec('Calendário')+'<div class="dg">';
-  D.calendarios.forEach(function(c,i){h+=dRow('Calendário '+(i+1),esc(c));});
-  h+=dRow(D.calendarios.length?'Juntar outro':'Ligar o Google Calendar','O endereço é secreto: '+cmd('--calendario'))
-    +dRow('Meses que se podem ver','',dStp('meses_agenda'))+dRow('Ler a cada','',dStp('calendario_min'))+'</div>';
+  h+=dSec(tr('Ecrã'))+'<div class="dg">'
+    +dRow(tr('Proteção do ecrã'),tr('Mexe tudo 1 ou 2 píxeis de vez em quando'),dSw('protecao',v.protecao_ecra))
+    +dRow(tr('Apagar à noite'),tr('Se o PC estiver desligado'),dSw('noite',!!v.noite_inicio))
+    +(v.noite_inicio?dRow(tr('Das'),'',dStp('noite_inicio'))+dRow(tr('Até às'),'',dStp('noite_fim')):'')
+    +dRow(tr('Apagar de dia'),tr('Se o PC estiver desligado'),dSw('dia',!!v.dia_inicio))
+    +(v.dia_inicio?dRow(tr('Das'),'',dStp('dia_inicio'))+dRow(tr('Até às'),'',dStp('dia_fim')):'')
+    +dRow(tr('Esperar'),tr('Depois de o PC desligar'),dStp('noite_espera_min'))+'</div>';
+  h+=dSec(tr('Brilho'))+'<div class="dg">'
+    +dRow(tr('Automático de dia'),'',dSw('bauto',v.brilho_dia==='auto'))
+    +(v.brilho_dia!=='auto'?dRow(tr('Brilho de dia'),'',dStp('brilho_dia')):'')
+    +dRow(tr('Baixar ao fim do dia'),tr('Desce aos poucos até ao brilho da noite'),dSw('tarde',!!v.brilho_inicio))
+    +(v.brilho_inicio?dRow(tr('A partir das'),'',dStp('brilho_inicio'))+dRow(tr('Brilho da noite'),'',dStp('brilho_noite'))
+      +dRow(tr('Demora a descer'),'',dStp('brilho_transicao_min')):'')+'</div>';
+  h+=dSec(tr('Computador'))+'<div class="dg">'
+    +dRow(tr('Placa de rede'),tr('MAC, para o ligar'),dTx('pc_mac','AA:BB:CC:DD:EE:FF'))
+    +dRow(tr('Verificar a cada'),'IP: '+esc(D.pc_ip||'—'),dStp('pc_verificar_min'))+'</div>';
+  h+=dSec(tr('Tempo'))+'<div class="dg">'
+    +dRow(tr('Localidade'),'',dTx('tempo',tr('Ex.: Porto')))+dRow(tr('Atualizar a cada'),'',dStp('tempo_min'))+'</div>';
+  h+=dSec(tr('Calendário'))+'<div class="dg">';
+  D.calendarios.forEach(function(c,i){h+=dRow(tr('Calendário ')+(i+1),esc(c));});
+  h+=dRow(D.calendarios.length?tr('Juntar outro'):tr('Ligar o Google Calendar'),tr('O endereço é secreto: ')+cmd('--calendario'))
+    +dRow(tr('Meses que se podem ver'),'',dStp('meses_agenda'))+dRow(tr('Ler a cada'),'',dStp('calendario_min'))+'</div>';
   h+=dSec('GitHub')+'<div class="dg">'
-    +dRow('Utilizador','Token: '+(D.token_gh?'sim':'não')+' · '+cmd('--github token'),dTx('github','o_teu_utilizador'))+'</div>';
-  h+=dSec('Futebol')+'<div class="dg">';
+    +dRow(tr('Utilizador'),'Token: '+(D.token_gh?tr('sim'):tr('não'))+' · '+cmd('--github token'),dTx('github',tr('o_teu_utilizador')))+'</div>';
+  h+=dSec(tr('Futebol'))+'<div class="dg">';
   v.futebol.forEach(function(e,i){var n=e.ligas.length;
-    h+=dRow(esc(e.nome),n+(n===1?' competição':' competições'),dSw('eq'+i,e.ativo),' lk" data-eq="'+i);});
-  h+=(v.futebol.length<6?'<div class="dr lk" data-eq="-1"><span class="dmais">'+ICO_MAIS2+'Juntar equipa</span></div>':'')
-    +dRow('Em jogo, ver a cada','',dStp('futebol_seg'))+'</div>';
-  h+=dSec('Despertadores')+'<div class="dg">'
-    +dRow('Adiar','',dStp('soneca_min'))+dRow('Calar ao fim de','',dStp('alarme_max_min'))+'</div>';
+    h+=dRow(esc(e.nome),n+(n===1?tr(' competição'):tr(' competições')),dSw('eq'+i,e.ativo),' lk" data-eq="'+i);});
+  h+=(v.futebol.length<6?'<div class="dr lk" data-eq="-1"><span class="dmais">'+ICO_MAIS2+tr('Juntar equipa')+'</span></div>':'')
+    +dRow(tr('Em jogo, ver a cada'),'',dStp('futebol_seg'))+'</div>';
+  h+=dSec(tr('Despertadores'))+'<div class="dg">'
+    +dRow(tr('Adiar'),'',dStp('soneca_min'))+dRow(tr('Calar ao fim de'),'',dStp('alarme_max_min'))+'</div>';
   var antes=$('#vista .defs'),topo=antes?antes.scrollTop:0;   /* volta ao mesmo sitio da lista */
-  painelAberto('Definições','<div class="defs">'+h+'</div>','');
+  painelAberto(tr('Definições'),'<div class="defs">'+h+'</div>','');
   $('#vista .defs').scrollTop=topo;}
 function vistaEquipa(){var e=S.defEq.e,ch='';
   S.def.ligas.forEach(function(l){ch+='<button class="chip'+(e.ligas.indexOf(l.slug)>=0?' on':'')+'" data-lg="'+esc(l.slug)+'">'+esc(l.nome)+'</button>';});
-  painelAberto(S.defEq.i>=0?'Equipa':'Nova equipa','<div class="defs">'+dSec('Equipa')+'<div class="dg">'
-    +dRow('Nome','','<input class="din" data-eqc="nome" value="'+esc(e.nome)+'" placeholder="Ex.: Benfica" autocomplete="off">')
-    +dRow('Número na ESPN','No endereço da equipa (…/id/437/…)',
+  painelAberto(S.defEq.i>=0?tr('Equipa'):tr('Nova equipa'),'<div class="defs">'+dSec(tr('Equipa'))+'<div class="dg">'
+    +dRow(tr('Nome'),'','<input class="din" data-eqc="nome" value="'+esc(e.nome)+'" placeholder="Ex.: Benfica" autocomplete="off">')
+    +dRow(tr('Número na ESPN'),tr('No endereço da equipa (…/id/437/…)'),
       '<input class="din" data-eqc="id" value="'+esc(e.id)+'" placeholder="Ex.: 437" inputmode="numeric" autocomplete="off">')+'</div>'
-    +dSec('Competições')+'<div class="chips">'+ch+'</div>'
-    +'<div class="acoes">'+(S.defEq.i>=0?'<button class="btxt" data-eqapagar="1">Apagar</button>':'')
-    +'<button class="bfil" data-eqguardar="1">Guardar</button></div></div>','');}
+    +dSec(tr('Competições'))+'<div class="chips">'+ch+'</div>'
+    +'<div class="acoes">'+(S.defEq.i>=0?'<button class="btxt" data-eqapagar="1">'+tr('Apagar')+'</button>':'')
+    +'<button class="bfil" data-eqguardar="1">'+tr('Guardar')+'</button></div></div>','');}
 function avisoDef(t,erro){var l=$('#vista .vl');if(!l)return;l.textContent=t;l.classList.toggle('erro',!!erro);
   clearTimeout(S.defAv);S.defAv=setTimeout(function(){var m=$('#vista .vl');if(m){m.textContent='';m.classList.remove('erro');}},erro?7000:2500);}
 var pendDef={},tDef=0;
@@ -2920,12 +3178,12 @@ function guardarDef(o,redesenhar,ja){var k;for(k in o)pendDef[k]=o[k];clearTimeo
   tDef=setTimeout(function(){var d=pendDef;pendDef={};
     fetch('/api/definicoes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})
       .then(function(r){return r.json();}).then(function(r){
-        if(!r.v){avisoDef(r.erro||'Não consegui guardar',true);return;}
+        if(!r.v){avisoDef(tr(r.erro)||tr('Não consegui guardar'),true);return;}
         var ok=r.ok,erro=r.erro;delete r.ok;delete r.erro;S.def=r;
-        if(!ok){if(S.vista==='def'&&!S.defEq)vistaDefinicoes();avisoDef(erro,true);return;}
+        if(!ok){if(S.vista==='def'&&!S.defEq)vistaDefinicoes();avisoDef(tr(erro),true);return;}
         if(redesenhar&&S.vista==='def'&&!S.defEq)vistaDefinicoes();
-        avisoDef('Guardado');setTimeout(atualizar,1500);if('github_repo' in d)setTimeout(function(){seguirAtualizacao(0);},400);})
-      .catch(function(){avisoDef('Sem ligação ao painel',true);});},ja?0:700);}
+        avisoDef(tr('Guardado'));setTimeout(atualizar,1500);if('github_repo' in d)setTimeout(function(){seguirAtualizacao(0);},400);})
+      .catch(function(){avisoDef(tr('Sem ligação ao painel'),true);});},ja?0:700);}
 function carregarDef(){fetch('/api/definicoes').then(function(r){return r.json();}).then(function(r){S.def=r;
   if(S.vista==='def'&&!S.defEq)vistaDefinicoes();}).catch(function(){});}
 function passoDef(k,d){var v=S.def.v,n,c;tocou();
@@ -2939,7 +3197,7 @@ $('#vista').addEventListener('pointerdown',function(e){var b=e.target.closest?e.
   repD=setTimeout(function r(){passoDef(k,d);repD=setTimeout(r,110);},450);});
 ['pointerup','pointercancel'].forEach(function(t){document.addEventListener(t,function(){clearTimeout(repD);});});
 $('#vista').addEventListener('change',function(e){var t=e.target;if(!t.getAttribute||!S.def)return;
-  var k=t.getAttribute('data-tx');if(!k)return;var o={};o[k]=t.value.trim();S.def.v[k]=o[k];avisoDef('A guardar…');guardarDef(o,true,true);});
+  var k=t.getAttribute('data-tx');if(!k)return;var o={};o[k]=t.value.trim();S.def.v[k]=o[k];avisoDef(tr('A guardar…'));guardarDef(o,true,true);});
 $('#vista').addEventListener('keydown',function(e){if(e.key==='Enter'&&e.target.blur)e.target.blur();});   /* Concluido = guardar */
 $('#vista').addEventListener('input',function(e){tocou();var t=e.target,c=t.getAttribute&&t.getAttribute('data-eqc');
   if(c&&S.defEq)S.defEq.e[c]=t.value.trim();});
@@ -2954,12 +3212,15 @@ function pedirAtualizacao(acao){tocou();
   fetch('/api/atualizacao',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({acao:acao})})
     .then(function(r){return r.json();}).then(function(a){S.def.atual=a;vistaDefinicoes();seguirAtualizacao(0);
       if(acao==='instalar'){var tI=setInterval(atualizar,2500);setTimeout(function(){clearInterval(tI);},90000);}})   /* recarrega mal o painel volte */
-    .catch(function(){avisoDef('Sem ligação ao painel',true);});}
+    .catch(function(){avisoDef(tr('Sem ligação ao painel'),true);});}
 function cliqueDefinicoes(e){var t=function(s){return e.target.closest(s);},b,v=S.def&&S.def.v;if(!v)return false;
   if((b=t('[data-refrescar]'))){tocou();b.classList.add('gira');fetch('/api/calendario/atualizar',{method:'POST'}).catch(function(){});
-    avisoDef('A atualizar…');setTimeout(atualizar,1500);setTimeout(atualizar,5000);
-    setTimeout(function(){b.classList.remove('gira');avisoDef('Atualizado');atualizar();},9000);return true;}
+    avisoDef(tr('A atualizar…'));setTimeout(atualizar,1500);setTimeout(atualizar,5000);
+    setTimeout(function(){b.classList.remove('gira');avisoDef(tr('Atualizado'));atualizar();},9000);return true;}
   if(t('[data-procurar]')){pedirAtualizacao('procurar');return true;}
+  if((b=t('[data-lingua]'))){var lg=b.getAttribute('data-lingua');tocou();if(lg===L)return true;   /* muda e recarrega a pagina */
+    fetch('/api/definicoes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({lingua:lg})})
+      .then(function(){location.reload();}).catch(function(){avisoDef(tr('Sem ligação ao painel'),true);});return true;}
   if((b=t('[data-bmov]'))){var pm=b.getAttribute('data-bmov').split(','),l3=v.botoes.slice(),a=l3.indexOf(pm[0]),z=a+(+pm[1]);tocou();
     if(a<0||z<0||z>=l3.length)return true;l3.splice(a,1);l3.splice(z,0,pm[0]);v.botoes=l3;desenharBotoes(l3);
     vistaDefinicoes();guardarDef({botoes:l3});return true;}
@@ -2969,21 +3230,22 @@ function cliqueDefinicoes(e){var t=function(s){return e.target.closest(s);},b,v=
     else if(id==='dia'){o.dia_inicio=v.dia_inicio?null:'08:00';o.dia_fim=v.dia_inicio?null:'17:00';}
     else if(id==='tarde')o.brilho_inicio=v.brilho_inicio?null:'21:00';
     else if(id==='bauto')o.brilho_dia=v.brilho_dia==='auto'?60:'auto';
+    else if(id==='protecao'){o.protecao_ecra=!v.protecao_ecra;S.protecao=o.protecao_ecra;deslocar();}
     else if(id.indexOf('b_')===0){var bi=id.slice(2),bl=v.botoes.slice(),bp=bl.indexOf(bi);
       if(bp>=0)bl.splice(bp,1);else bl.push(bi);o.botoes=bl;desenharBotoes(bl);}
     else if(id.indexOf('eq')===0){var i=+id.slice(2),l=JSON.parse(JSON.stringify(v.futebol));l[i].ativo=!l[i].ativo;o.futebol=l;}
     for(var k in o)v[k]=o[k];vistaDefinicoes();guardarDef(o,true,true);return true;}
   if((b=t('[data-eq]'))){var j=+b.getAttribute('data-eq'),x=j>=0?v.futebol[j]:{id:'',nome:'',ligas:[],ativo:true};tocou();
     S.defEq={i:j,e:JSON.parse(JSON.stringify(x))};desenharVista();return true;}
-  if((b=t('[data-lg]'))){var g=b.getAttribute('data-lg'),L=S.defEq.e.ligas,q=L.indexOf(g);tocou();
-    if(q>=0)L.splice(q,1);else L.push(g);b.classList.toggle('on',q<0);return true;}
+  if((b=t('[data-lg]'))){var g=b.getAttribute('data-lg'),LG=S.defEq.e.ligas,q=LG.indexOf(g);tocou();
+    if(q>=0)LG.splice(q,1);else LG.push(g);b.classList.toggle('on',q<0);return true;}
   if(t('[data-eqguardar]')||t('[data-eqapagar]')){var l2=JSON.parse(JSON.stringify(v.futebol)),E=S.defEq;tocou();
     if(t('[data-eqapagar]'))l2.splice(E.i,1);else if(E.i>=0)l2[E.i]=E.e;else l2.push(E.e);
     fetch('/api/definicoes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({futebol:l2})})
-      .then(function(r){return r.json();}).then(function(r){if(!r.ok){avisoDef(r.erro||'Não consegui guardar',true);return;}
+      .then(function(r){return r.json();}).then(function(r){if(!r.ok){avisoDef(tr(r.erro)||tr('Não consegui guardar'),true);return;}
         delete r.ok;delete r.erro;S.def=r;
-        S.defEq=null;desenharVista();avisoDef('Guardado');setTimeout(atualizar,1500);})
-      .catch(function(){avisoDef('Sem ligação ao painel',true);});return true;}
+        S.defEq=null;desenharVista();avisoDef(tr('Guardado'));setTimeout(atualizar,1500);})
+      .catch(function(){avisoDef(tr('Sem ligação ao painel'),true);});return true;}
   return false;}
 
 /* ================= mes ================= */
@@ -3004,17 +3266,17 @@ function desenharMes(){
   $('#grelha').innerHTML=h;
   var lim=limitesMes();$('#ant').disabled=m<=lim[0];$('#seg').disabled=m>=lim[1];}
 function estadoCab(){var c=S.cal,e=$('#est'),t='';
-  if(c&&c.configurado&&c.ok===false&&(S.evs.length||c.t))t='Sem ligação ao Google: '+(c.erro||'');
+  if(c&&c.configurado&&c.ok===false&&(S.evs.length||c.t))t=tr('Sem ligação ao Google: ')+(c.erro||'');
   e.innerHTML=t?ICO_NUVEM:'';e.title=t;}
 
 /* ================= toques ================= */
 function tocou(){S.toque=Date.now();}
-function botoes(){$('#bpc').classList.toggle('ativo',S.vista==='pc');$('#bgh').classList.toggle('ativo',S.vista==='github');
+function botoes(){$('#bpc').classList.toggle('ativo',S.vista==='pc');$('#tempo').classList.toggle('ativo',S.vista==='tempo');$('#bgh').classList.toggle('ativo',S.vista==='github');
   $('#bal').classList.toggle('ativo',S.vista==='alarme');
   desenharJogo();}
-function voltar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();S.mes=null;S.toque=0;botoes();desenharMes();desenharQuadro();}
+function voltar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;S.prevDia=null;if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();S.mes=null;S.toque=0;botoes();desenharMes();desenharQuadro();}
 function fechar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;botoes();desenharMes();desenharQuadro();}
-function abrir(v){tocou();S.vista=S.vista===v?null:v;S.alEd=null;S.defEq=null;if(S.sel){S.sel=null;desenharMes();}botoes();desenharQuadro();}
+function abrir(v){tocou();S.vista=S.vista===v?null:v;S.alEd=null;S.defEq=null;S.prevDia=null;if(S.sel){S.sel=null;desenharMes();}botoes();desenharQuadro();}
 function escolherDia(k){tocou();var d=dloc(k);S.sel=(S.sel===k)?null:k;S.vista=null;botoes();
   if(d.getMonth()!==S.mes.getMonth()||d.getFullYear()!==S.mes.getFullYear()){
     var lim=limitesMes(),m=inicioMes(d);if(m>=lim[0]&&m<=lim[1])S.mes=m;}
@@ -3024,9 +3286,12 @@ $('#bpc').onclick=function(){abrir('pc');
     setTimeout(atualizar,12000);setTimeout(atualizar,33000);}};
 $('#bgh').onclick=function(){abrir('github');};
 $('#bal').onclick=function(){abrir('alarme');};
+$('#tempo').onclick=function(){abrir('tempo');};
 $('#bdef').onclick=function(){abrir('def');carregarDef();};
 $('#grelha').onclick=function(e){var b=e.target.closest?e.target.closest('.dd'):null;if(b)escolherDia(b.getAttribute('data-k'));};
 $('#evs').onclick=function(e){if(!e.target.closest)return;if(e.target.closest('[data-ligar]')){ligarPC();return;}
+  var q=e.target.closest('[data-pd]');if(q){tocou();S.prevDia=+q.getAttribute('data-pd');desenharAgenda();return;}   /* um dia: as horas */
+  if(e.target.closest('[data-prevvolta]')){tocou();S.prevDia=null;desenharAgenda();return;}                        /* volta aos 7 dias */
   var r=e.target.closest('[data-k]');if(r)escolherDia(r.getAttribute('data-k'));};
 function mudarMes(n){tocou();var m=S.mes,lim=limitesMes(),x=new Date(m.getFullYear(),m.getMonth()+n,1);
   if(x<lim[0]||x>lim[1])return;S.mes=x;desenharMes();}
@@ -3039,15 +3304,19 @@ $('#vista').onclick=function(e){if(!e.target.closest)return;
   var q=e.target.closest('[data-g]');if(q){tocou();dicaGitHub(q.getAttribute('data-g'));}};
 function ligarPC(){tocou();S.pcErro='';if(S.pcp){S.pcp.a_ligar=true;S.pc='';}desenharAgenda();   /* responde logo, sem esperar */
   fetch('/api/pc/ligar',{method:'POST'}).then(function(r){return r.json();}).then(function(r){
-    if(!r.ok){if(S.pcp){S.pcp.a_ligar=false;S.pc='';}S.pcErro=r.erro||'Erro desconhecido';desenharAgenda();
+    if(!r.ok){if(S.pcp){S.pcp.a_ligar=false;S.pc='';}S.pcErro=r.erro||tr('Erro desconhecido');desenharAgenda();
       setTimeout(function(){S.pcErro='';desenharAgenda();},10000);}
   }).catch(function(){}).then(function(){setTimeout(atualizar,800);});}
 
 /* ================= dados: um pedido a cada 30 s (os eventos e o GitHub so vem quando mudam) ================= */
+function pedir(url,ms){var c=window.AbortController?new AbortController():null,t;   /* fetch que desiste ao fim de ms */
+  return Promise.race([fetch(url,c?{signal:c.signal}:{}),new Promise(function(_,nao){t=setTimeout(function(){if(c)c.abort();nao(new Error('tempo'));},ms);})])
+    .then(function(r){clearTimeout(t);return r.json();},function(e){clearTimeout(t);throw e;});}
 var aPedir=false;
 function atualizar(){if(aPedir)return;aPedir=true;
-  fetch('/api/tudo?rev='+S.rev+'&grev='+S.grev).then(function(r){return r.json()}).then(function(r){aPedir=false;
-    if(r.versao!==S.ver){location.reload();return;}
+  pedir('/api/tudo?rev='+S.rev+'&grev='+S.grev,20000).then(function(r){aPedir=false;
+    if(r.versao!==S.ver||(r.lingua&&r.lingua!==L)){location.reload();return;}
+    if(S.protecao!==r.protecao){S.protecao=r.protecao;deslocar();}
     S.falhas=0;modoDescanso(false);$('#bdef').classList.toggle('novo',!!r.atualizacao);
     if(!pendDef.botoes)desenharBotoes(r.botoes);desenharPC(r.pc);desenharGitHub(r.github);desenharTempo(r.tempo);
     if(r.futebol&&(!S.fut||r.futebol.rev!==S.fut.rev))desenharJogo(r.futebol);
@@ -3078,6 +3347,8 @@ document.addEventListener('contextmenu',function(e){e.preventDefault();});
 document.addEventListener('selectstart',function(e){if(e.target.tagName!=='INPUT')e.preventDefault();});
 addEventListener('resize',function(){ajustarRelogio();if(S.vista==='github')desenharVista();});
 
+if(L==='en'){var sp=document.querySelectorAll('.sem span');for(var i=0;i<7;i++)sp[i].textContent='MTWTFSS'.charAt(i);}
+$('#tqp').textContent=tr('Parar');$('#tqs').textContent=tr('Despertador');
 relogio();ajustarRelogio();desenharMes();atualizar();acordado();
 if(document.fonts&&document.fonts.ready)document.fonts.ready.then(ajustarRelogio);
 if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(function(){});
@@ -3165,15 +3436,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, sair)
     signal.signal(signal.SIGHUP, sair)
     carregar_cache(cfg)
-    threading.Thread(target=loop_pc, daemon=True).start()
-    threading.Thread(target=loop_cal, daemon=True).start()
-    threading.Thread(target=loop_tempo, daemon=True).start()
-    threading.Thread(target=loop_ecra, daemon=True).start()
-    threading.Thread(target=loop_github, daemon=True).start()
-    threading.Thread(target=loop_futebol, daemon=True).start()
-    threading.Thread(target=loop_alarmes, daemon=True).start()
-    threading.Thread(target=loop_atualizacoes, daemon=True).start()
-    threading.Thread(target=vigiar_ficheiro, daemon=True).start()
+    for parte in (loop_pc, loop_cal, loop_tempo, loop_ecra, loop_github, loop_futebol, loop_alarmes,
+                  loop_atualizacoes, vigiar_ficheiro):
+        em_fundo(parte)
     host = "0.0.0.0" if cfg["aberto_na_rede"] else "127.0.0.1"
     print(f"Painel {VERSAO_NOME} em http://localhost:{cfg['porta_painel']}  (Ctrl+C para parar)")
     import logging

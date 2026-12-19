@@ -55,5 +55,7 @@
     "pc",
     "github",
     "alarme"
-  ]
+  ],
+  "lingua": "pt",
+  "protecao_ecra": true
 }
