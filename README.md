@@ -1,72 +1,84 @@
-# Painel para telemóvel antigo
+# Painel: turn an old Android phone into a desk dashboard
 
-Um telemóvel Android parado transformado num painel de secretária, ao lado do computador. Mostra a hora, a agenda do
-Google Calendar, o tempo, os jogos da tua equipa em direto, o gráfico de contribuições do GitHub e tem despertadores.
-Também liga o computador pela rede e apaga o ecrã quando o computador está desligado.
+An idle Android phone becomes a dashboard that sits next to your computer. It shows:
+- the time and the weather;
+- your Google Calendar agenda;
+- your football team's matches, live;
+- your GitHub contribution graph.
 
-Tudo corre **no próprio telemóvel** (Python no Termux). **No computador não se instala nada.**
+It also has alarms, can **turn your PC on over the network**, and switches the screen off while the PC is off.
 
-> Foi feito e afinado para um **Maze Comet** (Android 7.0, ecrã 18:9 deitado, 720 × 360 px na página). Deve funcionar
-> noutros telemóveis Android, mas o desenho pode precisar de ajustes e algumas partes (ver «Limitações») podem não
-> funcionar em versões do Android mais recentes.
+Everything runs **on the phone itself** (Python in Termux). **Nothing is installed on the computer.**
 
-![Painel principal](imagens/principal.png)
+> Built and tuned for a **Maze Comet** (Android 7.0, 18:9 screen in landscape, 720 × 360 px page). It should work on
+> other Android phones, but the layout may need tweaks and some parts may not work on newer Android versions (see
+> *Limitations*).
+>
+> **The interface is in Portuguese (Portugal).** Menu names below are given in Portuguese, with a translation.
 
-| Computador | GitHub | Definições |
+![Main screen](images/main.png)
+
+| Computer | GitHub | Settings |
 |---|---|---|
-| ![Computador](imagens/computador.png) | ![GitHub](imagens/github.png) | ![Definições](imagens/definicoes.png) |
+| ![Computer](images/computer.png) | ![GitHub](images/github.png) | ![Settings](images/settings.png) |
 
-| Despertadores | Despertador a tocar |
+| Alarms | Alarm ringing |
 |---|---|
-| ![Despertadores](imagens/despertadores.png) | ![A tocar](imagens/despertador-a-tocar.png) |
+| ![Alarms](images/alarms.png) | ![Alarm ringing](images/alarm-ringing.png) |
 
-*(As imagens usam dados de teste.)* · Versão atual: **1.1**. As alterações de cada versão estão no
-[`CHANGELOG.md`](CHANGELOG.md).
-
----
-
-## O que faz
-
-- **Relógio grande** em duas linhas, com o dia, a data e o tempo ao lado.
-- **Agenda** do Google Calendar: os próximos eventos numa lista compacta ("em 4 h", "faltam 20 min") e o mês inteiro à
-  direita. Tocar num dia mostra os eventos desse dia.
-- **Tempo** atual (Open-Meteo, sem registo).
-- **Futebol em direto**: nos dias de jogo da equipa seguida aparece o jogo por cima da agenda, com o resultado, o minuto
-  e um aviso de **GOLO** segundos depois de acontecer. Por omissão segue o FC Porto e a Seleção Nacional.
-- **Computador**: vê pela rede se o PC está ligado e tem um botão para o **ligar à distância** (Wake-on-LAN).
-- **GitHub**: o gráfico de contribuições, a sequência de dias e o total do ano. No botão aparece a tua foto de perfil.
-- **Definições no próprio painel** (roda dentada ao lado do mês): horários do ecrã, brilho, localidade do tempo,
-  utilizador do GitHub, equipas de futebol, despertadores, quais botões aparecem e por que ordem, etc., sem abrir o
-  Termux. Também é aí que se atualizam os
-  dados e se instalam versões novas do painel a partir do GitHub.
-- **Despertadores**: criar, editar, ligar e desligar no próprio painel, com dias da semana, **Adiar** e **Parar**. O
-  som começa baixo e vai subindo.
-- **Ecrã inteligente** (com a app *Painel Ecrã*, incluída):
-  - à noite (23:30–07:30) e de dia (08:00–17:00), o ecrã **apaga-se** se o computador estiver desligado e volta a
-    acender quando o ligas;
-  - o brilho desce aos poucos ao fim do dia;
-  - o despertador acende o ecrã mesmo a meio da noite.
-- **Poupado**: a página só pede dados de 30 em 30 s e o servidor só vai à internet quando é preciso (calendário de
-  10 em 10 min, tempo de 30 em 30 min; durante um jogo, de 8 em 8 s).
+*(Screenshots use test data.)* · Current version: **1.1**. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each
+version.
 
 ---
 
-## O que é preciso
+## Features
+
+- **Big clock** on two lines, with the weekday, date and weather next to it.
+- **Google Calendar agenda**:
+  - upcoming events in a compact list ("em 4 h" = in 4 h, "faltam 20 min" = 20 min left);
+  - the whole month on the right;
+  - tap a day to see that day's events.
+- **Current weather** (Open-Meteo, no sign-up).
+- **Live football**: on match days, the match appears above the agenda with the score, the minute and a **GOLO**
+  (goal) alert a few seconds after it happens. By default it follows FC Porto and the Portugal national team.
+- **Computer**: sees over the network whether the PC is on, and has a button to **turn it on remotely** (Wake-on-LAN).
+- **GitHub**: contribution graph, current streak and yearly total. The button shows your profile photo.
+- **Settings in the dashboard itself** (gear icon next to the month name), with no need to open Termux:
+  - screen schedules and brightness;
+  - weather location and GitHub user;
+  - football teams and alarms;
+  - which buttons are shown and in which order.
+
+  Settings is also where you refresh the data and install new versions from GitHub.
+- **Alarms**: create, edit and switch them on or off in the dashboard. You can choose the weekdays, snooze (**Adiar**)
+  and stop (**Parar**) them. The sound starts quietly and gets louder.
+- **Smart screen** (with the included *Painel Ecrã* app):
+  - at night (23:30–07:30) and during the day (08:00–17:00), the screen **turns off** while the PC is off and turns back
+    on when you switch the PC on;
+  - brightness goes down gradually in the evening;
+  - an alarm turns the screen on even in the middle of the night.
+- **Light on resources**:
+  - the page asks for data every 30 s;
+  - the server only goes online when needed: calendar every 10 min, weather every 30 min, every 8 s during a match.
+
+---
+
+## Requirements
 
 | | |
 |---|---|
-| Telemóvel | Android 7 ou mais recente, sempre ligado ao carregador, na mesma rede (Wi-Fi) que o PC |
-| [Termux](https://f-droid.org/packages/com.termux/) | do **F-Droid** (a versão da Play Store está desatualizada e não funciona bem) |
-| [Termux:Boot](https://f-droid.org/packages/com.termux.boot/) | também do F-Droid, para o painel arrancar sozinho quando o telemóvel liga |
-| Google Chrome | já vem no telemóvel; é onde o painel se mostra |
-| App **Painel Ecrã** | está em [`app/painel-ecra.apk`](app/painel-ecra.apk); serve para apagar/acender o ecrã e mudar o brilho |
-| PC (opcional) | só para o ligar à distância: tem de ter cabo de rede e o Wake-on-LAN ativo (ver secção 8) |
+| Phone | Android 7 or newer, always on the charger, on the same network (Wi-Fi) as the PC |
+| [Termux](https://f-droid.org/packages/com.termux/) | from **F-Droid** (the Play Store version is outdated and doesn't work well) |
+| [Termux:Boot](https://f-droid.org/packages/com.termux.boot/) | also from F-Droid, so the dashboard starts by itself when the phone boots |
+| Google Chrome | already on the phone; this is where the dashboard is shown |
+| **Painel Ecrã** app | in [`app/painel-ecra.apk`](app/painel-ecra.apk); turns the screen off/on and changes the brightness |
+| PC (optional) | only to turn it on remotely: it needs a network cable and Wake-on-LAN enabled (see section 8) |
 
 ---
 
-## 1. Preparar o Termux
+## 1. Set up Termux
 
-Instala o **Termux** e o **Termux:Boot** pelo F-Droid. Abre o Termux e corre, uma linha de cada vez:
+Install **Termux** and **Termux:Boot** from F-Droid. Open Termux and run, one line at a time:
 
 ```sh
 pkg update && pkg upgrade
@@ -74,267 +86,267 @@ pkg install python git openssh play-audio
 pip install flask icalendar recurring-ical-events
 ```
 
-`openssh` serve para atualizares o painel a partir do PC. `play-audio` é o som dos despertadores.
+`openssh` lets you update the dashboard from your PC. `play-audio` plays the alarm sound.
 
-**Não deixes o Android adormecer o Termux:**
+**Don't let Android put Termux to sleep:**
 
-- vai a *Definições → Bateria → Otimização da bateria* (o caminho muda de telemóvel para telemóvel);
-- põe o **Termux** e o **Termux:Boot** em **Não otimizar**.
+- go to *Settings → Battery → Battery optimization* (the path differs between phones);
+- set **Termux** and **Termux:Boot** to **Don't optimize**.
 
-## 2. Pôr o painel no telemóvel
+## 2. Get the dashboard onto the phone
 
-**Opção A: com o git** (o mais simples para quem vem do GitHub). No Termux:
+**Option A: with git** (easiest if you're coming from GitHub). In Termux:
 
 ```sh
-git clone https://github.com/O_TEU_UTILIZADOR/painel-maze-comet
+git clone https://github.com/YOUR_USER/painel-maze-comet
 cd painel-maze-comet
 ```
 
-Para atualizar mais tarde não precisas do Termux. O painel vê uma vez por dia se há uma versão nova no GitHub e mostra
-um ponto azul na roda dentada. Em **Definições → Painel**, toca em **Atualizar**: o painel instala a versão nova e
-reinicia-se sozinho. Também dá com `git pull`.
+You don't need Termux to update later. Once a day the dashboard checks GitHub for a new version and shows a blue dot on
+the gear icon. In **Definições → Painel** (Settings → Dashboard), tap **Atualizar** (Update): the dashboard installs the
+new version and restarts by itself. `git pull` works too.
 
-**Opção B: copiar só o `painel.py` a partir do PC** (ver secção 9).
+**Option B: copy just `painel.py` from your PC** (see section 9).
 
-## 3. Primeiro arranque
+## 3. First run
 
 ```sh
 python painel.py
 ```
 
-Na primeira vez cria o `config.json`, que é onde fica a tua configuração. Deixa-o a correr e passa ao passo seguinte. A
-configuração das secções 7 e 8 faz-se noutra sessão do Termux: desliza do lado esquerdo do ecrã e escolhe *New session*.
+The first time, it creates `config.json`, where your settings are stored. Leave it running and go to the next step. For
+sections 7 and 8, use another Termux session: swipe in from the left edge of the screen and choose *New session*.
 
-## 4. Abrir o painel no Chrome em ecrã inteiro
+## 4. Open the dashboard in Chrome, full screen
 
-1. No Chrome, abre `http://localhost:8080`.
-2. No menu (⋮), escolhe **Adicionar ao ecrã principal**.
-3. Abre o painel a partir desse ícone: assim não aparecem as barras do Chrome.
-4. Toca uma vez no relógio para pôr o painel em ecrã inteiro, deitado.
+1. In Chrome, open `http://localhost:8080`.
+2. In the menu (⋮), choose **Add to Home screen**.
+3. Open the dashboard from that icon, so Chrome's bars don't show.
+4. Tap the clock once to go full screen in landscape.
 
-## 5. App Painel Ecrã (apagar e acender o ecrã, brilho)
+## 5. Painel Ecrã app (screen off/on, brightness)
 
-1. Copia o [`app/painel-ecra.apk`](app/painel-ecra.apk) para o telemóvel e abre-o.
-   - O Android vai pedir para permitir **fontes desconhecidas**: no Android 7 está em *Definições → Segurança*.
-2. Abre a app **Painel Ecrã** e toca em:
-   - **Dar permissão de administrador**: só é usada para apagar o ecrã;
-   - **Dar permissão para mudar o brilho**.
-3. Usa os dois botões **Testar** da app para confirmar.
-4. Em *Definições → Segurança → Bloqueio de ecrã*, escolhe **Nenhum** ou **Deslizar**. Com PIN ou padrão, a app não
-   consegue voltar a acender o painel.
-5. Teste a partir do Termux:
+1. Copy [`app/painel-ecra.apk`](app/painel-ecra.apk) to the phone and open it.
+   - Android will ask you to allow **unknown sources**: on Android 7 it's under *Settings → Security*.
+2. Open the **Painel Ecrã** app and tap:
+   - **Dar permissão de administrador** (grant admin permission): only used to turn the screen off;
+   - **Dar permissão para mudar o brilho** (allow changing the brightness).
+3. Use the app's two **Testar** (test) buttons to check.
+4. In *Settings → Security → Screen lock*, choose **None** or **Swipe**. With a PIN or pattern, the app can't wake the
+   dashboard again.
+5. Test from Termux:
 
    ```sh
    python painel.py --ecra teste
    ```
 
-   O ecrã deve apagar ao fim de 5 s e voltar a acender 10 s depois.
+   The screen should turn off after 5 s and back on 10 s later.
 
-> Para desinstalar a app: primeiro tira-lhe a permissão de administrador em *Definições → Segurança →
-> Administradores do dispositivo*.
+> To uninstall the app, first remove its admin permission in *Settings → Security → Device administrators*.
 
-## 6. Arranque automático
+## 6. Start automatically
 
 ```sh
 python painel.py --arranque
 ```
 
-Isto cria `~/.termux/boot/painel.sh`. Abre a app **Termux:Boot** uma vez e reinicia o telemóvel para testar.
+This creates `~/.termux/boot/painel.sh`. Open the **Termux:Boot** app once, then reboot the phone to test.
 
-Quando o telemóvel liga, este script:
-- impede o Android de adormecer o Termux;
-- arranca o servidor SSH (para as atualizações);
-- arranca o painel;
-- abre o painel no ecrã.
+When the phone boots, this script:
+- keeps Android from putting Termux to sleep;
+- starts the SSH server (for updates);
+- starts the dashboard;
+- opens the dashboard on the screen.
 
-O registo fica em `~/painel-maze-comet/painel.log` (vê-o com `tail -f painel.log`).
+The log is in `~/painel-maze-comet/painel.log` (watch it with `tail -f painel.log`).
 
-## 7. Configurar cada parte
+## 7. Configure each part
 
-**Quase tudo se muda no próprio painel**: toca na **roda dentada** ao lado do nome do mês. Aí estão:
-- os horários do ecrã e o brilho;
-- a placa de rede do PC e a localidade do tempo;
-- o utilizador do GitHub e as equipas de futebol;
-- os tempos do calendário e dos despertadores.
+**Almost everything is changed in the dashboard itself**: tap the **gear icon** next to the month name. You'll find:
+- the screen schedules and brightness;
+- the PC's network card and the weather location;
+- the GitHub user and the football teams;
+- the calendar and alarm timings.
 
-Fica guardado logo, sem reiniciar. As alterações só se podem fazer no próprio telemóvel.
+Changes are saved immediately, with no restart, and can only be made on the phone itself.
 
-Pelo **Termux** ficam só as coisas secretas (o endereço do calendário e o token do GitHub) e os testes. Os comandos
-correm-se dentro da pasta do painel.
+Only secrets (the calendar address and the GitHub token) and tests are left for **Termux**. Run the commands inside the
+dashboard's folder.
 
 ### Google Calendar
-1. No **computador**, abre o Google Calendar.
-2. Vai a *Definições → (o teu calendário) → Integrar calendário* e copia o **Endereço secreto no formato iCal**.
-3. No telemóvel, corre isto e cola o endereço:
+1. On a **computer**, open Google Calendar.
+2. Go to *Settings → (your calendar) → Integrate calendar* and copy the **Secret address in iCal format**.
+3. On the phone, run this and paste the address:
 
    ```sh
    python painel.py --calendario
    ```
 
-Podes ligar vários calendários. Se correres o mesmo comando outra vez, mostra os que tens e deixa apagar
-(`apagar 2`). O endereço é **secreto**: fica só no `config.json`, no telemóvel.
+You can add several calendars. Running the same command again lists the ones you have and lets you remove one
+(`apagar 2` removes the second). The address is **secret**: it stays only in `config.json`, on the phone.
 
-### Tempo
+### Weather
 ```sh
 python painel.py --tempo "Porto"
 ```
 
-### Computador (ver se está ligado e ligá-lo)
-1. No PC (Windows), corre `ipconfig /all` e procura o **Endereço físico** da placa de rede com cabo, por exemplo
+### Computer (see if it's on, and turn it on)
+1. On the PC (Windows), run `ipconfig /all` and find the **Physical Address** of the wired network card, for example
    `AA-BB-CC-DD-EE-FF`.
-2. No telemóvel:
+2. On the phone:
    ```sh
-   python painel.py --ligar AA:BB:CC:DD:EE:FF   # guarda o endereço (e envia já o sinal para ligar)
-   python painel.py --testar                    # com o PC ligado: encontra-o na rede e guarda o IP
+   python painel.py --ligar AA:BB:CC:DD:EE:FF   # saves the address (and sends the wake-up signal right away)
+   python painel.py --testar                    # with the PC on: finds it on the network and saves its IP
    ```
 
-Se o IP do PC mudar, o painel volta a encontrá-lo pelo endereço físico.
+If the PC's IP changes, the dashboard finds it again by its physical address.
 
 ### GitHub
 ```sh
-python painel.py --github o_teu_utilizador
-python painel.py --github token      # opcional: um token só de leitura (usa a API oficial)
-python painel.py --github apagar
+python painel.py --github your_username
+python painel.py --github token      # optional: a read-only token (uses the official API)
+python painel.py --github apagar     # remove
 ```
 
-### Futebol
-- Por omissão segue o **FC Porto** e **Portugal**.
-- Nas **Definições** podes desligar uma equipa, juntar outra (até 6) e escolher as competições.
-- Para juntar uma equipa precisas do **número dela na ESPN**. Aparece no endereço da página da equipa em espn.com,
-  por exemplo `.../team/_/id/437/...` para o FC Porto. Depois escolhes as competições onde ela joga.
+### Football
+- By default it follows **FC Porto** and **Portugal**.
+- In **Definições** (Settings) you can switch a team off, add others (up to 6) and choose the competitions.
+- To add a team you need its **ESPN number**. It's in the address of the team's page on espn.com, for example
+  `.../team/_/id/437/...` for FC Porto. Then pick the competitions it plays in.
 
-Para testar um dia:
+To test a given day:
 ```sh
-python painel.py --futebol              # jogos de hoje
-python painel.py --futebol 2026-12-13   # jogos de um dia concreto
+python painel.py --futebol              # today's matches
+python painel.py --futebol 2026-12-13   # matches on a specific day
 ```
 
-### Despertadores
-Criam-se no próprio painel, no botão do relógio. Para ouvir o som e acertar o volume:
+### Alarms
+You create them in the dashboard, with the alarm-clock button. To hear the sound and set the volume:
 ```sh
 python painel.py --alarme teste
 ```
 
-- O som usa o **volume de multimédia** do telemóvel.
-- Se ninguém o parar, o despertador cala-se ao fim de 10 min.
-- O tempo do **Adiar** é `soneca_min` no `config.json` (5 min).
+- The sound uses the phone's **media volume**.
+- If nobody stops it, the alarm goes quiet after 10 min.
+- The snooze (**Adiar**) time is `soneca_min` in `config.json` (5 min).
 
-### Horários do ecrã e brilho
+### Screen schedules and brightness
 ```sh
-python painel.py --noite 23:30 07:30    # à noite, apaga o ecrã se o PC estiver desligado (ou: --noite desligar)
-python painel.py --dia 08:00 17:00      # o mesmo de dia                                    (ou: --dia desligar)
-python painel.py --tarde 21:00 20       # a partir das 21:00 o brilho desce até 20 %        (ou: --tarde desligar)
-python painel.py --brilho 30            # muda o brilho agora, para testar (0-100 ou auto)
+python painel.py --noite 23:30 07:30    # at night, turn the screen off while the PC is off (or: --noite desligar)
+python painel.py --dia 08:00 17:00      # the same during the day                          (or: --dia desligar)
+python painel.py --tarde 21:00 20       # from 21:00, brightness goes down to 20 %          (or: --tarde desligar)
+python painel.py --brilho 30            # change the brightness now, to test (0-100 or auto)
 ```
 
-Estes horários também se mudam nas Definições do painel. Todas as opções estão também no `config.json`; vê o
-[`config.exemplo.json`](config.exemplo.json).
+These schedules can also be changed in the dashboard's Settings. Every option is also in `config.json`; see
+[`config.example.json`](config.example.json).
 
-## 8. Preparar o PC para ligar pela rede (Wake-on-LAN)
+## 8. Prepare the PC to be turned on over the network (Wake-on-LAN)
 
-Só é preciso para o botão **Ligar**. O PC tem de estar ligado à rede **por cabo**.
+Only needed for the **Ligar** (turn on) button. The PC must be connected to the network **by cable**.
 
-**Na BIOS/UEFI** (os nomes mudam de marca para marca):
-- ativa **Wake on LAN**, **S5 LAN Wake Up** ou **Power On by PCI-E**;
-- se existir **ErP/EuP**, desativa-o (corta a energia à placa de rede).
+**In the BIOS/UEFI** (names vary by brand):
+- enable **Wake on LAN**, **S5 LAN Wake Up** or **Power On by PCI-E**;
+- if there's an **ErP/EuP** option, disable it (it cuts power to the network card).
 
-**No Windows:**
-1. *Gestor de dispositivos → Adaptadores de rede →* (a placa com cabo) *→ Propriedades → Avançadas*:
-   - **Wake on Magic Packet** → Ativado;
-   - **Shutdown Wake-On-Lan** → Ativado (placas Realtek);
-   - se houver o separador *Gestão de energia*, marca **Permitir que este dispositivo reative o computador**.
-2. *Painel de Controlo → Opções de energia → Escolher a função dos botões de energia*: desativa
-   **Ativar arranque rápido**.
+**In Windows:**
+1. *Device Manager → Network adapters →* (the wired card) *→ Properties → Advanced*:
+   - **Wake on Magic Packet** → Enabled;
+   - **Shutdown Wake-On-Lan** → Enabled (Realtek cards);
+   - if there's a *Power Management* tab, tick **Allow this device to wake the computer**.
+2. *Control Panel → Power Options → Choose what the power buttons do*: turn off **Turn on fast startup**.
 
-Teste: encerra o PC e corre `python painel.py --ligar` no telemóvel.
+Test: shut the PC down and run `python painel.py --ligar` on the phone.
 
-## 9. Atualizar o painel a partir do PC
+## 9. Update the dashboard from your PC
 
-No Termux, uma vez:
+In Termux, once:
 ```sh
-passwd     # escolhe uma palavra-passe
-whoami     # o teu utilizador (algo como u0_a123)
-sshd       # arranca o servidor SSH (porta 8022); o arranque automático já o faz
+passwd     # choose a password
+whoami     # your user name (something like u0_a123)
+sshd       # starts the SSH server (port 8022); the autostart script already does this
 ```
 
-O IP do telemóvel está nas definições de Wi-Fi. No PowerShell do Windows:
+The phone's IP is in its Wi-Fi settings. In Windows PowerShell:
 ```powershell
-scp -P 8022 "$env:USERPROFILE\Downloads\painel.py" UTILIZADOR@IP_DO_TELEMOVEL:~/painel-maze-comet/
+scp -P 8022 "$env:USERPROFILE\Downloads\painel.py" USER@PHONE_IP:~/painel-maze-comet/
 ```
 
-O painel vê que o ficheiro mudou e reinicia-se sozinho; a página recarrega também sozinha.
+The dashboard notices the file changed and restarts by itself; the page reloads by itself too.
 
-Se instalaste assim, só com o `painel.py`, podes escrever o repositório (`utilizador/nome`) em **Definições → Painel →
-Repositório**. A partir daí, o painel avisa quando houver uma versão nova no GitHub e instala-a com um toque. A versão
-anterior fica guardada em `painel.py.anterior`.
+If you installed it this way, with just `painel.py`, you can enter the repository (`user/name`) in **Definições → Painel →
+Repositório** (Settings → Dashboard → Repository). From then on, the dashboard tells you when there's a new version on
+GitHub and installs it with one tap. The previous version is kept as `painel.py.anterior`.
 
 ---
 
-## Ficheiros que o painel cria no telemóvel
+## Files the dashboard creates on the phone
 
-| Ficheiro | O que tem |
+| File | Contents |
 |---|---|
-| `config.json` | a tua configuração, **incluindo endereços secretos e tokens** |
-| `calendario_cache.json` | cópia dos eventos (para mostrar a agenda logo ao arrancar, mesmo sem internet) |
-| `github_foto.img` | a foto de perfil do GitHub |
-| `alarme_1/2/3.wav` | o som do despertador (criado na primeira vez) |
-| `painel.log` | o registo |
+| `config.json` | your settings, **including secret addresses and tokens** |
+| `calendario_cache.json` | a copy of the events (so the agenda shows right away at startup, even offline) |
+| `github_foto.img` | your GitHub profile photo |
+| `alarme_1/2/3.wav` | the alarm sound (created the first time) |
+| `painel.log` | the log |
 
-Estão todos no [`.gitignore`](.gitignore). **Nunca partilhes o `config.json`.**
+They're all in [`.gitignore`](.gitignore). **Never share `config.json`.**
 
-## Segurança e privacidade
+## Security and privacy
 
-- O painel só aceita ligações do **próprio telemóvel** (`"aberto_na_rede": false`). Ninguém na tua rede o consegue abrir.
-- Os endereços do calendário e os tokens ficam só no telemóvel, no `config.json`. Os comandos mostram-nos meio tapados.
-- O SSH do Termux fica protegido pela palavra-passe que escolheste com `passwd`.
+- The dashboard only accepts connections from **the phone itself** (`"aberto_na_rede": false`). Nobody else on your
+  network can open it.
+- Calendar addresses and tokens stay only on the phone, in `config.json`. Commands show them partly masked.
+- Termux's SSH is protected by the password you chose with `passwd`.
 
-## Resolução de problemas
+## Troubleshooting
 
-| Problema | O que fazer |
+| Problem | What to do |
 |---|---|
-| `scp`: *Connection refused* | o `sshd` não está a correr: abre o Termux e corre `sshd` |
-| O painel para sozinho passado um tempo | põe o Termux e o Termux:Boot em **Não otimizar** na bateria |
-| O ecrã não apaga/acende | corre `python painel.py --ecra teste` e confirma as permissões na app Painel Ecrã |
-| O ecrã acende mas fica no bloqueio | tira o PIN/padrão do bloqueio de ecrã (secção 5) |
-| O PC aparece sempre desligado | `python painel.py --testar` com o PC ligado; confirma que estão na mesma rede |
-| O botão Ligar não liga o PC | revê a secção 8 (BIOS, Windows e arranque rápido) |
-| O despertador não faz som | `pkg install play-audio`, `python painel.py --alarme teste` e sobe o volume de multimédia |
-| A agenda diz "Liga o Google Calendar" | `python painel.py --calendario` |
+| `scp`: *Connection refused* | `sshd` isn't running: open Termux and run `sshd` |
+| The dashboard stops by itself after a while | set Termux and Termux:Boot to **Don't optimize** in the battery settings |
+| The screen doesn't turn off/on | run `python painel.py --ecra teste` and check the permissions in the Painel Ecrã app |
+| The screen turns on but stays on the lock screen | remove the PIN/pattern screen lock (section 5) |
+| The PC always shows as off | run `python painel.py --testar` with the PC on; check both are on the same network |
+| The Ligar button doesn't turn the PC on | go through section 8 again (BIOS, Windows and fast startup) |
+| The alarm makes no sound | `pkg install play-audio`, then `python painel.py --alarme teste`, and turn up the media volume |
+| The agenda says "Liga o Google Calendar" | `python painel.py --calendario` |
 
-## Limitações
+## Limitations
 
-- **Desenhado para 720 × 360** (Maze Comet deitado). Também está ajustado para 720 × 290 e funciona ao alto, mas
-  noutros ecrãs pode precisar de afinação.
-- **Ver se o PC está ligado** usa a tabela de vizinhos da rede (ARP). A partir do **Android 10** as apps deixaram de a
-  poder ler. Nesses telemóveis o painel não sabe se o PC está ligado e o ecrã segue só os horários. O botão Ligar
-  continua a funcionar.
-- **Futebol**: usa dados públicos da ESPN, que não são um serviço oficial e podem mudar. A Taça da Liga não aparece.
-- **Despertadores**: só tocam se o painel estiver a correr no Termux. Não substituem o despertador do telemóvel nos dias
-  em que não podes mesmo falhar.
+- **Designed for 720 × 360** (Maze Comet in landscape). It's also tuned for 720 × 290 and works in portrait, but other
+  screens may need adjustments.
+- **The interface is in Portuguese** (Portugal).
+- **Detecting whether the PC is on** uses the network neighbour table (ARP). Since **Android 10**, apps can no longer read
+  it. On those phones the dashboard can't tell whether the PC is on, so the screen follows the schedules only. The Ligar
+  button still works.
+- **Football**: uses ESPN's public data, which isn't an official service and may change. The Taça da Liga (Portuguese
+  League Cup) isn't covered.
+- **Alarms**: they only ring while the dashboard is running in Termux. Don't rely on them alone on days you really
+  can't miss.
 
-## Compilar a app Painel Ecrã (opcional)
+## Building the Painel Ecrã app (optional)
 
-O código está em [`app/`](app/). Para compilar num Linux (Debian/Ubuntu) com `aapt`, `android-sdk-platform-23`,
-`dalvik-exchange`, `zipalign`, `apksigner` e um JDK:
+The source is in [`app/`](app/). To build it on Linux (Debian/Ubuntu) you need `aapt`, `android-sdk-platform-23`,
+`dalvik-exchange`, `zipalign`, `apksigner` and a JDK:
 
 ```sh
 cd app && ./build.sh
 ```
 
-Na primeira vez cria uma chave de assinatura (`app/chave.jks`). Guarda-a bem e **não a publiques**: o
-[`.gitignore`](.gitignore) já a deixa de fora. Para instalar uma versão nova por cima da antiga, a APK tem de ser
-assinada com a mesma chave.
+The first time, it creates a signing key (`app/chave.jks`). Keep it safe and **don't publish it**:
+[`.gitignore`](.gitignore) already leaves it out. To install a new version over the old one, the APK must be signed with
+the same key.
 
-## Licença
+## License
 
-O código deste projeto está sob a licença **MIT** (ver [`LICENSE`](LICENSE)): podes usá-lo, mudá-lo e partilhá-lo,
-desde que mantenhas o aviso de copyright e a licença.
+This project's code is under the **MIT** license (see [`LICENSE`](LICENSE)): you can use, modify and share it, as long as
+you keep the copyright notice and the license.
 
-## Créditos e licenças de terceiros
+## Credits and third-party licenses
 
-- **Letra**: [Google Sans Flex](https://github.com/googlefonts/googlesans-flex), SIL Open Font License 1.1 (vai dentro do
-  `painel.py`; a licença está em [`licencas/GoogleSansFlex-OFL.txt`](licencas/GoogleSansFlex-OFL.txt)).
-- **Ícones**: desenhos dos [Material Icons](https://github.com/google/material-design-icons) da Google
-  (Apache License 2.0).
-- **Dados do tempo**: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).
-- **Futebol**: dados públicos da ESPN. **Agenda**: Google Calendar (iCal). **Contribuições**: GitHub.
+- **Font**: [Google Sans Flex](https://github.com/googlefonts/googlesans-flex), SIL Open Font License 1.1. It's embedded in
+  `painel.py`; the license is in [`licenses/GoogleSansFlex-OFL.txt`](licenses/GoogleSansFlex-OFL.txt).
+- **Icons**: drawings from Google's [Material Icons](https://github.com/google/material-design-icons) (Apache License 2.0).
+- **Weather data**: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).
+- **Football**: ESPN's public data. **Agenda**: Google Calendar (iCal). **Contributions**: GitHub.

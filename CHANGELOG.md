@@ -1,40 +1,50 @@
-# Registo de alterações
+# Changelog
 
-O número da versão instalada aparece no painel, em **Definições → Painel → Versão instalada**.
+The installed version is shown in the dashboard under **Definições → Painel → Versão instalada** (Settings → Dashboard →
+Installed version).
 
-## 1.1 — 19/12/2026
+## 1.1 — 2026-12-19
 
-### Novidades
-- **Definições no próprio painel** (roda dentada ao lado do nome do mês): horários do ecrã, brilho, placa de rede do
-  PC, localidade do tempo, calendário, utilizador do GitHub, futebol e despertadores, sem abrir o Termux. Fica tudo
-  guardado logo, sem reiniciar.
-- **Escolher os botões**: em Definições → Botões escolhes quais aparecem e por que ordem. Com o botão do GitHub
-  escondido, o painel deixa de ir buscar os dados ao GitHub.
-- **Atualizações pelo GitHub**: o painel vê uma vez por dia se há uma versão nova, mostra um ponto azul na roda
-  dentada e instala-a com um toque (Definições → Painel → Atualizar). Funciona com `git clone` ou, para quem copiou só
-  o `painel.py`, escrevendo o repositório nas Definições. A versão anterior fica guardada em `painel.py.anterior`.
-- **Equipas de futebol nas Definições**: ligar ou desligar cada equipa, juntar outras (até 6) e escolher as
-  competições.
+### New
+- **Settings in the dashboard itself** (gear icon next to the month name). With no need to open Termux, you can change:
+  - screen schedules and brightness;
+  - the PC's network card and the weather location;
+  - the calendar settings and the GitHub user;
+  - football teams and alarms.
 
-### Mudanças
-- O botão de atualizar saiu do cabeçalho do mês e passou para **Definições → Painel → Atualizar os dados**.
-- Ao tocar num dia do calendário, os eventos desse dia aparecem **no lugar dos próximos eventos**, com o relógio
-  sempre à vista. Já não há X: volta-se aos próximos eventos tocando outra vez no dia ou esperando 1 minuto.
-- O **computador** aparece no lugar dos próximos eventos, em vez de tapar o calendário. Nos dias sem jogo ocupa o
-  espaço todo; nos dias de jogo fica por baixo do jogo.
+  Everything is saved immediately, with no restart.
+- **Choose the buttons**: in Settings → Buttons, pick which ones are shown and in which order. With the GitHub button
+  hidden, the dashboard stops fetching GitHub data.
+- **Updates from GitHub**:
+  - once a day the dashboard checks for a new version and shows a blue dot on the gear icon;
+  - one tap installs it (Settings → Dashboard → Update);
+  - it works with `git clone` or, if you only copied `painel.py`, by entering the repository in Settings;
+  - the previous version is kept as `painel.py.anterior`.
+- **Football teams in Settings**: switch each team on or off, add others (up to 6) and choose the competitions.
 
-## 1.0 — 18/12/2026
+### Changed
+- The refresh button moved from the month header to **Settings → Dashboard → Refresh data**.
+- Tapping a calendar day now shows that day's events **in place of the upcoming events**, with the clock always visible.
+  There's no close button any more: tap the day again, or wait 1 minute, to go back to the upcoming events.
+- The **computer** card now appears in place of the upcoming events instead of covering the calendar. On days without a
+  match it fills the whole area; on match days it sits below the match.
 
-Primeira versão publicada.
+## 1.0 — 2026-12-18
 
-- Relógio grande em duas linhas, no estilo do Pixel (Material 3), tema escuro com azul de destaque.
-- Agenda do Google Calendar (um ou mais calendários): mês com pontos, próximos eventos numa lista compacta e os
-  eventos de cada dia.
-- Tempo atual (Open-Meteo).
-- Futebol em direto (ESPN) para o FC Porto e a Seleção: resultado, minuto e aviso de golo segundos depois.
-- Computador: ver pela rede se está ligado e ligá-lo à distância (Wake-on-LAN).
-- GitHub: gráfico de contribuições, dias seguidos e foto de perfil no botão.
-- Despertadores com som pelo Termux (`play-audio`), a subir de volume, com Adiar e Parar.
-- App **Painel Ecrã**: apaga o ecrã à noite e de dia quando o PC está desligado, acende-o quando o PC liga ou toca um
-  despertador, e baixa o brilho ao fim do dia.
-- Arranque automático com o Termux:Boot e reinício sozinho quando o `painel.py` é atualizado.
+First published version.
+
+- Big two-line clock in the Pixel (Material 3) style, dark theme with a blue accent.
+- Google Calendar agenda (one or more calendars):
+  - a month view with dots;
+  - upcoming events in a compact list;
+  - each day's events.
+- Current weather (Open-Meteo).
+- Live football (ESPN) for FC Porto and Portugal: score, minute and a goal alert within seconds.
+- Computer: sees over the network whether it's on, and turns it on remotely (Wake-on-LAN).
+- GitHub: contribution graph, streak, and your profile photo on the button.
+- Alarms with sound through Termux (`play-audio`), getting louder, with snooze and stop.
+- **Painel Ecrã** app:
+  - turns the screen off at night and during the day while the PC is off;
+  - turns it on when the PC starts or an alarm rings;
+  - lowers the brightness in the evening.
+- Autostart with Termux:Boot, and automatic restart when `painel.py` is updated.
