@@ -12,11 +12,16 @@ Tudo corre **no próprio telemóvel** (Python no Termux). **No computador não s
 
 ![Painel principal](imagens/principal.png)
 
-| GitHub | Despertadores | Despertador a tocar |
+| Computador | GitHub | Definições |
 |---|---|---|
-| ![GitHub](imagens/github.png) | ![Despertadores](imagens/despertadores.png) | ![A tocar](imagens/despertador-a-tocar.png) |
+| ![Computador](imagens/computador.png) | ![GitHub](imagens/github.png) | ![Definições](imagens/definicoes.png) |
 
-*(As imagens usam dados de teste.)*
+| Despertadores | Despertador a tocar |
+|---|---|
+| ![Despertadores](imagens/despertadores.png) | ![A tocar](imagens/despertador-a-tocar.png) |
+
+*(As imagens usam dados de teste.)* · Versão atual: **1.1**. As alterações de cada versão estão no
+[`CHANGELOG.md`](CHANGELOG.md).
 
 ---
 
@@ -30,6 +35,10 @@ Tudo corre **no próprio telemóvel** (Python no Termux). **No computador não s
   e um aviso de **GOLO** segundos depois de acontecer. Por omissão segue o FC Porto e a Seleção Nacional.
 - **Computador**: vê pela rede se o PC está ligado e tem um botão para o **ligar à distância** (Wake-on-LAN).
 - **GitHub**: o gráfico de contribuições, a sequência de dias e o total do ano. No botão aparece a tua foto de perfil.
+- **Definições no próprio painel** (roda dentada ao lado do mês): horários do ecrã, brilho, localidade do tempo,
+  utilizador do GitHub, equipas de futebol, despertadores, quais botões aparecem e por que ordem, etc., sem abrir o
+  Termux. Também é aí que se atualizam os
+  dados e se instalam versões novas do painel a partir do GitHub.
 - **Despertadores**: criar, editar, ligar e desligar no próprio painel, com dias da semana, **Adiar** e **Parar**. O
   som começa baixo e vai subindo.
 - **Ecrã inteligente** (com a app *Painel Ecrã*, incluída):
@@ -81,7 +90,9 @@ git clone https://github.com/O_TEU_UTILIZADOR/painel-maze-comet
 cd painel-maze-comet
 ```
 
-Para atualizar mais tarde: `cd painel-maze-comet && git pull`. O painel reinicia-se sozinho quando o ficheiro muda.
+Para atualizar mais tarde não precisas do Termux. O painel vê uma vez por dia se há uma versão nova no GitHub e mostra
+um ponto azul na roda dentada. Em **Definições → Painel**, toca em **Atualizar**: o painel instala a versão nova e
+reinicia-se sozinho. Também dá com `git pull`.
 
 **Opção B: copiar só o `painel.py` a partir do PC** (ver secção 9).
 
@@ -140,7 +151,16 @@ O registo fica em `~/painel-maze-comet/painel.log` (vê-o com `tail -f painel.lo
 
 ## 7. Configurar cada parte
 
-Todos os comandos correm-se no Termux, dentro da pasta do painel.
+**Quase tudo se muda no próprio painel**: toca na **roda dentada** ao lado do nome do mês. Aí estão:
+- os horários do ecrã e o brilho;
+- a placa de rede do PC e a localidade do tempo;
+- o utilizador do GitHub e as equipas de futebol;
+- os tempos do calendário e dos despertadores.
+
+Fica guardado logo, sem reiniciar. As alterações só se podem fazer no próprio telemóvel.
+
+Pelo **Termux** ficam só as coisas secretas (o endereço do calendário e o token do GitHub) e os testes. Os comandos
+correm-se dentro da pasta do painel.
 
 ### Google Calendar
 1. No **computador**, abre o Google Calendar.
@@ -179,10 +199,9 @@ python painel.py --github apagar
 
 ### Futebol
 - Por omissão segue o **FC Porto** e **Portugal**.
-- Para seguir outra equipa, muda a lista `"futebol"` no `config.json`:
-  - `"id"` é o número da equipa na ESPN. Aparece no endereço da página da equipa em espn.com, por exemplo
-    `.../team/_/id/437/...` para o FC Porto.
-  - `"ligas"` são as competições onde essa equipa joga, por exemplo `por.1`, `uefa.champions` ou `uefa.nations`.
+- Nas **Definições** podes desligar uma equipa, juntar outra (até 6) e escolher as competições.
+- Para juntar uma equipa precisas do **número dela na ESPN**. Aparece no endereço da página da equipa em espn.com,
+  por exemplo `.../team/_/id/437/...` para o FC Porto. Depois escolhes as competições onde ela joga.
 
 Para testar um dia:
 ```sh
@@ -208,7 +227,8 @@ python painel.py --tarde 21:00 20       # a partir das 21:00 o brilho desce até
 python painel.py --brilho 30            # muda o brilho agora, para testar (0-100 ou auto)
 ```
 
-Todas as opções estão também no `config.json`. Vê o [`config.exemplo.json`](config.exemplo.json).
+Estes horários também se mudam nas Definições do painel. Todas as opções estão também no `config.json`; vê o
+[`config.exemplo.json`](config.exemplo.json).
 
 ## 8. Preparar o PC para ligar pela rede (Wake-on-LAN)
 
@@ -243,6 +263,10 @@ scp -P 8022 "$env:USERPROFILE\Downloads\painel.py" UTILIZADOR@IP_DO_TELEMOVEL:~/
 ```
 
 O painel vê que o ficheiro mudou e reinicia-se sozinho; a página recarrega também sozinha.
+
+Se instalaste assim, só com o `painel.py`, podes escrever o repositório (`utilizador/nome`) em **Definições → Painel →
+Repositório**. A partir daí, o painel avisa quando houver uma versão nova no GitHub e instala-a com um toque. A versão
+anterior fica guardada em `painel.py.anterior`.
 
 ---
 
@@ -301,7 +325,12 @@ Na primeira vez cria uma chave de assinatura (`app/chave.jks`). Guarda-a bem e *
 [`.gitignore`](.gitignore) já a deixa de fora. Para instalar uma versão nova por cima da antiga, a APK tem de ser
 assinada com a mesma chave.
 
-## Créditos e licenças
+## Licença
+
+O código deste projeto está sob a licença **MIT** (ver [`LICENSE`](LICENSE)): podes usá-lo, mudá-lo e partilhá-lo,
+desde que mantenhas o aviso de copyright e a licença.
+
+## Créditos e licenças de terceiros
 
 - **Letra**: [Google Sans Flex](https://github.com/googlefonts/googlesans-flex), SIL Open Font License 1.1 (vai dentro do
   `painel.py`; a licença está em [`licencas/GoogleSansFlex-OFL.txt`](licencas/GoogleSansFlex-OFL.txt)).

@@ -43,6 +43,7 @@ import urllib.request
 from flask import Flask, Response, jsonify, request
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+VERSAO_NOME = "1.1"                                   # ver CHANGELOG.md
 VERSAO = os.stat(os.path.abspath(__file__)).st_mtime  # muda quando o ficheiro e atualizado
 CFG_FILE = os.path.join(BASE, "config.json")
 CACHE_CAL = os.path.join(BASE, "calendario_cache.json")
@@ -78,6 +79,8 @@ DEFAULTS = {
     "alarmes": [],                     # despertadores (criam-se no painel)
     "soneca_min": 5,                   # Adiar: volta a tocar daqui a estes minutos
     "alarme_max_min": 10,              # se ninguem o parar, cala-se ao fim destes minutos
+    "github_repo": None,               # "utilizador/nome" do repositorio, para procurar atualizacoes do painel.py
+    "botoes": ["pc", "github", "alarme"],   # botoes por baixo da data, por esta ordem (os que faltam nao aparecem)
 }
 
 
@@ -747,19 +750,12 @@ def configurar_tempo(args):
         print("Tempo desligado.")
         return 0
     try:
-        m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", entrada)
-        if m:
-            local = {"nome": entrada, "lat": float(m.group(1)), "lon": float(m.group(2))}
-        else:
-            res = obter_json(GEO_URL, {"name": entrada, "count": 10, "language": "pt", "format": "json"}).get("results") or []
-            if not res:
-                print("Não encontrei essa localidade. Experimenta outro nome ou latitude,longitude.")
-                return 1
-            r = ([x for x in res if x.get("country_code") == "PT"] or res)[0]
-            nome = ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country")) if x)
-            local = {"nome": nome, "lat": round(r["latitude"], 4), "lon": round(r["longitude"], 4)}
-            print(f"Encontrei: {nome} ({local['lat']}, {local['lon']})")
+        local = procurar_local(entrada)
+        print(f"Encontrei: {local['nome']} ({local['lat']}, {local['lon']})")
         t = ler_tempo(local)
+    except ValueError as e:
+        print(e)
+        return 1
     except Exception as e:  # noqa: BLE001
         print("ERRO:", msg_erro(e, ""))
         return 1
@@ -883,7 +879,9 @@ def loop_github():
     while True:
         cfg = load_cfg()
         espera = 30 * 60
-        if not utilizador_gh(cfg.get("github")):
+        if "github" not in botoes_cfg(cfg):
+            pass                                       # botao escondido: nao vai ao GitHub
+        elif not utilizador_gh(cfg.get("github")):
             if github["ok"] is not None or github["dias"]:
                 github.update(ok=None, erro=None, dias=[], total=None, rev=github["rev"] + 1)
         else:
@@ -1051,7 +1049,7 @@ def quando(iso):
 
 def jogos_do_dia(cfg, dia):
     """Os jogos das equipas seguidas nesse dia (um pedido pequeno por competicao)."""
-    seguidas = {str(e["id"]): e for e in cfg.get("futebol") or [] if e.get("id")}
+    seguidas = {str(e["id"]): e for e in cfg.get("futebol") or [] if e.get("id") and e.get("ativo", True) is not False}
     ligas = []
     for e in seguidas.values():
         for s in e.get("ligas") or []:
@@ -1113,18 +1111,22 @@ def em_jogo(j):
     return j["estado"] == "in" and j["fase"] != "STATUS_HALFTIME"
 
 
+futebol_acordar = threading.Event()
+
+
 def loop_futebol():
     ultima_procura, avisos = 0.0, 0
     while True:
+        futebol_acordar.clear()
         cfg = load_cfg()
         agora = time.time()
         hoje = dt.date.today()
         try:
-            if not cfg.get("futebol"):
+            if not any(e.get("ativo", True) is not False for e in cfg.get("futebol") or []):
                 if futebol["jogos"]:
                     futebol.update(jogos=[], dia=None)
                     futebol_mudou()
-                time.sleep(600)
+                futebol_acordar.wait(600)
                 continue
             vivos = [j for j in futebol["jogos"] if j["estado"] == "in"]
             # procura os jogos do dia: ao arrancar, ao mudar o dia e ao meio-dia (horas podem mudar)
@@ -1168,7 +1170,7 @@ def loop_futebol():
             espn_site.fechar()
         if futebol["erro"]:
             espera = max(espera, 30.0)
-        time.sleep(espera)
+        futebol_acordar.wait(espera)                   # as definicoes acordam-no quando as equipas mudam
 
 
 def futebol_para_pagina():
@@ -1595,6 +1597,267 @@ def configurar_alarme(args):
     return 0
 
 
+# ----------------------------------------------------------------- definicoes (no proprio painel)
+# O que se pode mudar no ecra de Definicoes. Os enderecos secretos do calendario e os tokens nao passam por aqui:
+# continuam a entrar so pelo Termux.
+NUMEROS = {"noite_espera_min": (0, 60), "pc_verificar_min": (1, 60), "calendario_min": (5, 240), "tempo_min": (10, 240),
+           "meses_agenda": (1, 12), "brilho_noite": (1, 100), "brilho_transicao_min": (0, 240), "futebol_seg": (3, 60),
+           "soneca_min": (1, 30), "alarme_max_min": (1, 60)}
+HORAS = ("noite_inicio", "noite_fim", "dia_inicio", "dia_fim", "brilho_inicio")   # "HH:MM", ou None = desligado
+BOTOES = {"pc": "Computador", "github": "GitHub", "alarme": "Despertadores"}
+
+
+def botoes_cfg(cfg):
+    """Os botoes a mostrar, pela ordem escolhida (so os que existem, sem repetir)."""
+    lista = cfg.get("botoes")
+    if not isinstance(lista, list):
+        return list(DEFAULTS["botoes"])
+    out = []
+    for b in lista:
+        if b in BOTOES and b not in out:
+            out.append(b)
+    return out
+
+
+def procurar_local(entrada):
+    """Cidade (ou "lat,lon") -> {"nome", "lat", "lon"}. Da ValueError com a explicacao se nao encontrar."""
+    m = re.fullmatch(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)", entrada)
+    if m:
+        return {"nome": entrada, "lat": float(m.group(1)), "lon": float(m.group(2))}
+    res = obter_json(GEO_URL, {"name": entrada, "count": 10, "language": "pt", "format": "json"}).get("results") or []
+    if not res:
+        raise ValueError("Não encontrei essa localidade. Experimenta outro nome.")
+    r = ([x for x in res if x.get("country_code") == "PT"] or res)[0]
+    nome = ", ".join(x for x in (r.get("name"), r.get("admin1"), r.get("country")) if x)
+    return {"nome": nome, "lat": round(r["latitude"], 4), "lon": round(r["longitude"], 4)}
+
+
+def definicoes_para_pagina():
+    cfg = load_cfg()
+    v = {k: cfg.get(k) for k in (*NUMEROS, *HORAS, "brilho_dia", "pc_mac", "github", "github_repo")}
+    v["botoes"] = botoes_cfg(cfg)
+    v["tempo"] = cfg["tempo"].get("nome") if isinstance(cfg.get("tempo"), dict) else None
+    v["futebol"] = [{"id": str(e.get("id") or ""), "nome": str(e.get("nome") or ""), "ligas": list(e.get("ligas") or []),
+                     "ativo": e.get("ativo", True) is not False} for e in cfg.get("futebol") or [] if isinstance(e, dict)]
+    cals = []
+    for c in cfg.get("calendarios") or []:
+        u = normalizar_url(c if isinstance(c, str) else (c or {}).get("url"))
+        if u:
+            cals.append(mascarar(u))
+    return {"v": v, "calendarios": cals, "ligas": [{"slug": s, "nome": n} for s, n in NOMES_LIGAS.items()],
+            "pc_ip": cfg.get("pc_host"), "token_gh": bool(cfg.get("github_token")),
+            "versao": f"{VERSAO_NOME} · " + time.strftime("%d/%m/%Y", time.localtime(VERSAO)), "atual": atualizacao_para_pagina(),
+            "botoes_todos": [{"id": b, "nome": n} for b, n in BOTOES.items()]}
+
+
+def validar_equipas(lista):
+    if not isinstance(lista, list) or len(lista) > 6:
+        raise ValueError("No máximo 6 equipas.")
+    out = []
+    for e in lista:
+        e = e if isinstance(e, dict) else {}
+        eid, nome = str(e.get("id") or "").strip(), str(e.get("nome") or "").strip()[:40]
+        ligas = [s for s in (e.get("ligas") or []) if isinstance(s, str) and re.fullmatch(r"[a-z0-9_.]{2,40}", s)]
+        if not eid.isdigit() or not nome:
+            raise ValueError("Cada equipa precisa de um nome e do número da ESPN.")
+        if not ligas:
+            raise ValueError(f"Escolhe pelo menos uma competição para {nome}.")
+        out.append({"id": eid, "nome": nome, "ligas": ligas[:20], "ativo": e.get("ativo", True) is not False})
+    return out
+
+
+def guardar_definicoes(d):
+    """Valida e grava o que veio do ecra de Definicoes. Devolve a mensagem de erro, ou None."""
+    try:
+        for k, val in (d or {}).items():
+            if k in NUMEROS:
+                lo, hi = NUMEROS[k]
+                gravar_cfg(k, max(lo, min(hi, int(val))))
+            elif k in HORAS:
+                if val is not None and not hora_valida(str(val)):
+                    return "Hora inválida."
+                gravar_cfg(k, val)
+            elif k == "brilho_dia":
+                gravar_cfg(k, "auto" if val == "auto" else max(1, min(100, int(val))))
+            elif k == "pc_mac":
+                mac = normalizar_mac(val) if val else None
+                if val and not mac:
+                    return "Endereço físico inválido (ex.: AA:BB:CC:DD:EE:FF)."
+                gravar_cfg(k, mac)
+                pc_verificar.set()
+            elif k == "github":
+                u = utilizador_gh(val) if val else None
+                if val and not u:
+                    return "Isso não parece um utilizador do GitHub."
+                if u != utilizador_gh(load_cfg().get("github")):
+                    gravar_cfg("github", u)
+                    github.update(ok=None, erro=None, dias=[], total=None, rev=github["rev"] + 1)
+                    github_acordar.set()
+            elif k == "tempo":
+                txt = str(val or "").strip()
+                gravar_cfg("tempo", procurar_local(txt) if txt else None)
+                tempo_acordar.set()
+            elif k == "botoes":
+                if not isinstance(val, list):
+                    return "Lista de botões inválida."
+                novos = botoes_cfg({"botoes": val})
+                gravar_cfg("botoes", novos)
+                if "github" in novos:
+                    github_acordar.set()               # volta a ler o GitHub, se estava escondido
+            elif k == "github_repo":
+                repo = repo_cfg({"github_repo": val}) if val else None
+                if val and not repo:
+                    return "Escreve o repositório assim: utilizador/nome"
+                gravar_cfg("github_repo", repo)
+                atual.update(estado=None, erro=None, info=None, sha=None)
+                if repo:
+                    atual_acordar.set()                # procura ja
+            elif k == "futebol":
+                gravar_cfg("futebol", validar_equipas(val))
+                futebol["dia"] = None                  # volta a procurar os jogos de hoje
+                futebol_acordar.set()
+    except ValueError as e:
+        return str(e) if not str(e).startswith("invalid literal") else "Valor inválido."
+    except (TypeError, KeyError):
+        return "Valor inválido."
+    except Exception as e:  # noqa: BLE001  (sem internet ao procurar a localidade, por exemplo)
+        return msg_erro(e, "")[:160]
+    ecra_acordar.set()
+    alarme_acordar.set()
+    return None
+
+
+# ----------------------------------------------------------------- atualizacoes (pelo GitHub)
+# Quem instalou com "git clone" atualiza com git (fetch / pull). Quem copiou so o painel.py escreve nas Definicoes o
+# repositorio (utilizador/nome) e o painel compara o seu ficheiro com o do GitHub. Procura uma vez por dia, ou quando
+# se pede; instala so quando se toca em Atualizar. Depois de instalar, o painel reinicia-se sozinho.
+GH_API_BASE = os.environ.get("PAINEL_GH_API_BASE", "https://api.github.com")
+GH_RAW = os.environ.get("PAINEL_GH_RAW", "https://raw.githubusercontent.com")
+atual = {"estado": None, "erro": None, "info": None, "t": 0.0, "sha": None}
+atual_acordar = threading.Event()
+atual_lock = threading.Lock()
+
+
+def repo_cfg(cfg):
+    """'utilizador/nome' a partir do que estiver escrito (aceita tambem o endereco completo do GitHub)."""
+    m = re.fullmatch(r"\s*(?:https?://github\.com/)?([\w.-]+/[\w.-]+?)(?:\.git)?/?\s*", str(cfg.get("github_repo") or ""))
+    return m.group(1) if m else None
+
+
+def modo_atualizar(cfg):
+    if os.path.isdir(os.path.join(BASE, ".git")) and shutil.which("git"):
+        return "git"
+    return "ficheiro" if repo_cfg(cfg) else None
+
+
+def git(*args, timeout=90):
+    r = subprocess.run(["git", "-C", BASE, *args], capture_output=True, text=True, errors="replace",
+                       timeout=timeout, stdin=subprocess.DEVNULL)
+    if r.returncode:
+        linhas = (r.stderr or r.stdout).strip().splitlines()
+        raise RuntimeError(linhas[-1][:160] if linhas else "o git falhou")
+    return r.stdout.strip()
+
+
+def pedir_gh(url, binario=False):
+    pedido = urllib.request.Request(url, headers={"User-Agent": "painel-maze-comet",
+                                                  "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(pedido, timeout=30) as r:
+        dados = r.read()
+    return dados if binario else json.loads(dados.decode("utf-8"))
+
+
+def blob_sha(dados):
+    """O mesmo codigo que o git (e o GitHub) dao a um ficheiro com este conteudo."""
+    return hashlib.sha1(b"blob %d\0" % len(dados) + dados).hexdigest()
+
+
+def procurar_atualizacao():
+    cfg = load_cfg()
+    modo = modo_atualizar(cfg)
+    if modo == "git":
+        git("fetch", "--quiet")
+        n = int(git("rev-list", "--count", "HEAD..@{u}") or 0)
+        return (True, git("log", "-1", "--format=%cd|%s", "--date=format:%d/%m/%Y", "@{u}"), None) if n else (False, None, None)
+    if modo != "ficheiro":
+        return None, None, None
+    repo = repo_cfg(cfg)
+    arvore = pedir_gh(f"{GH_API_BASE}/repos/{repo}/git/trees/HEAD")
+    sha = next((x.get("sha") for x in arvore.get("tree") or [] if x.get("path") == "painel.py"), None)
+    if not sha:
+        raise RuntimeError("esse repositório não tem o painel.py")
+    caminho = os.path.abspath(__file__)
+    with open(caminho, "rb") as f:
+        if blob_sha(f.read()) == sha:
+            return False, None, sha
+    c = (pedir_gh(f"{GH_API_BASE}/repos/{repo}/commits?path=painel.py&per_page=1") or [{}])[0].get("commit") or {}
+    quando_c = ((c.get("committer") or {}).get("date") or "")
+    try:
+        t = dt.datetime.fromisoformat(quando_c.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        t = time.time()
+    if t < os.stat(caminho).st_mtime:
+        return False, None, sha                       # o teu ficheiro e mais recente do que o do GitHub
+    data = time.strftime("%d/%m/%Y", time.localtime(t))
+    return True, f"{data}|{(c.get('message') or '').splitlines()[0][:80] if c.get('message') else ''}", sha
+
+
+def verificar_atualizacao():
+    with atual_lock:
+        atual.update(estado="a_procurar", erro=None)
+        try:
+            nova, info, sha = procurar_atualizacao()
+            atual.update(estado=None if nova is None else ("nova" if nova else "atual"), info=info, sha=sha, t=time.time())
+        except Exception as e:  # noqa: BLE001
+            atual.update(estado="erro", erro=msg_erro(e, "")[:160], t=time.time())
+
+
+def instalar_atualizacao():
+    """Instala a versao do GitHub. O painel reinicia-se sozinho logo a seguir (vigiar_ficheiro)."""
+    cfg = load_cfg()
+    modo = modo_atualizar(cfg)
+    with atual_lock:
+        atual.update(estado="a_instalar", erro=None)
+    try:
+        if modo == "git":
+            git("pull", "--ff-only")
+        elif modo == "ficheiro":
+            dados = pedir_gh(f"{GH_RAW}/{repo_cfg(cfg)}/HEAD/painel.py", binario=True)
+            if atual.get("sha") and blob_sha(dados) != atual["sha"]:
+                raise RuntimeError("o ficheiro mudou entretanto; procura outra vez")
+            compile(dados.decode("utf-8"), "painel.py", "exec")   # nunca instala um ficheiro estragado
+            caminho = os.path.abspath(__file__)
+            shutil.copy2(caminho, caminho + ".anterior")          # a versao antiga fica guardada, por precaucao
+            with open(caminho + ".novo", "wb") as f:
+                f.write(dados)
+            os.replace(caminho + ".novo", caminho)
+        else:
+            raise RuntimeError("falta o repositório")
+        log("Atualização instalada; o painel vai reiniciar.")
+        with atual_lock:
+            atual.update(estado="atual", info=None)
+    except Exception as e:  # noqa: BLE001
+        with atual_lock:
+            atual.update(estado="erro", erro=msg_erro(e, "")[:160])
+
+
+def loop_atualizacoes():
+    atual_acordar.wait(120)                            # nao vai a internet logo ao arrancar
+    while True:
+        atual_acordar.clear()
+        if modo_atualizar(load_cfg()):
+            verificar_atualizacao()
+        else:
+            atual.update(estado=None, erro=None, info=None)
+        atual_acordar.wait(24 * 3600)                  # uma vez por dia (ou quando se pede)
+
+
+def atualizacao_para_pagina():
+    cfg = load_cfg()
+    return {"modo": modo_atualizar(cfg), "estado": atual["estado"], "erro": atual["erro"], "info": atual["info"],
+            "t": int(atual["t"] * 1000) if atual["t"] else None, "repo": repo_cfg(cfg)}
+
+
 def hora_valida(a):
     return bool(re.fullmatch(r"\d{1,2}:\d{2}", a)) and minutos(a) < 1440
 
@@ -1774,6 +2037,7 @@ def api_tudo():
         g["dias"] = github["dias"]
     return jsonify({"versao": VERSAO, "cal": cal, "tempo": tempo_estado["dados"], "ecra": ecra["ligado"], "github": g,
                     "futebol": futebol_para_pagina(), "alarmes": alarmes_para_pagina(),
+                    "atualizacao": atual["estado"] == "nova", "botoes": botoes_cfg(load_cfg()),
                     "pc": {"ligado": p["ligado"], "sem_rede": p["sem_rede"], "a_ligar": a_ligar(),
                            "visto": int(p["t"] * 1000) if p["t"] else None,
                            "desde": int(p["desde"] * 1000) if p["desde"] else None,
@@ -1850,6 +2114,39 @@ def api_alarmes_parar():
         alarme["soneca"] = None                        # tambem serve para cancelar uma soneca
         alarme_acordar.set()
     return jsonify({"ok": True, "alarmes": alarmes_para_pagina()})
+
+
+@app.get("/api/atualizacao")
+def api_atualizacao():
+    return jsonify(atualizacao_para_pagina())
+
+
+@app.post("/api/atualizacao")
+def api_atualizacao_pedir():
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return jsonify({"ok": False, "erro": "Só no próprio telemóvel."}), 403
+    acao = (request.get_json(silent=True) or {}).get("acao")
+    if atual["estado"] in ("a_procurar", "a_instalar"):
+        pass                                           # ja esta a tratar disso
+    elif acao == "instalar":
+        threading.Thread(target=instalar_atualizacao, daemon=True).start()
+    elif modo_atualizar(load_cfg()):
+        threading.Thread(target=verificar_atualizacao, daemon=True).start()
+    time.sleep(0.3)
+    return jsonify(atualizacao_para_pagina())
+
+
+@app.get("/api/definicoes")
+def api_definicoes():
+    return jsonify(definicoes_para_pagina())
+
+
+@app.post("/api/definicoes")
+def api_definicoes_gravar():
+    if request.remote_addr not in ("127.0.0.1", "::1"):     # so no proprio telemovel
+        return jsonify({"ok": False, "erro": "Só se pode mudar no próprio telemóvel."}), 403
+    erro = guardar_definicoes(request.get_json(silent=True) or {})
+    return jsonify({"ok": not erro, "erro": erro, **definicoes_para_pagina()})
 
 
 _ultimo_pedido = [0.0]
@@ -1936,6 +2233,19 @@ button:disabled{opacity:.3;cursor:default}
 .ev.passou{opacity:.5}
 .aperta .ev small{display:none}.aperta .ev .cor{height:20px}
 .agenda.rola{overflow-y:auto;scrollbar-width:none}.agenda.rola::-webkit-scrollbar{display:none}
+.pcl{display:flex;align-items:center;padding:9px 10px 9px 12px}
+.pcl .pci{width:44px;height:44px;border-radius:22px;margin-right:12px}
+.pcl .tx{flex:1;min-width:0}
+.pcl .tx b{display:block;font-size:17px;font-weight:500;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pcl .tx small{display:block;font-size:13px;line-height:1.3;color:var(--onv);overflow:hidden;text-overflow:ellipsis}
+.pcl .tx code{font:11.5px "Roboto Mono",monospace;color:var(--on)}
+.pcl .bton{margin-left:10px}
+/* sem jogo, o cartao do PC ocupa o espaco todo dos eventos */
+body:not(.comjogo) .pcl{flex:1 1 auto;padding:12px 16px 12px 18px}
+body:not(.comjogo) .pcl .pci{width:56px;height:56px;border-radius:28px;margin-right:14px}
+body:not(.comjogo) .pcl .pci svg{width:28px;height:28px}
+body:not(.comjogo) .pcl .tx b{font-size:20px}body:not(.comjogo) .pcl .tx small{font-size:14px;margin-top:2px}
+body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font-size:16px;margin-left:14px}
 .msg{padding:11px 16px 12px}
 .msg b{display:block;font-size:16px;font-weight:500}
 .qmsg{font-size:13px;line-height:1.45;margin-top:3px;color:var(--onv)}
@@ -1955,15 +2265,6 @@ button:disabled{opacity:.3;cursor:default}
 .jgolo{background:var(--onpric);color:var(--pric);border-radius:7px;padding:0 6px;margin-right:6px;font-weight:700;font-size:11.5px}
 .jogo.golo{background:var(--pric)}.jogo.golo .je,.jogo.golo .jsub,.jogo.golo .jsub b{color:var(--onpric)}
 
-/* Dia escolhido no calendario: ocupa a coluna da esquerda */
-.diaq{display:none;flex:1 1 auto;min-height:0;flex-direction:column}
-.comdia .diaq{display:flex}.comdia .topo,.comdia .agenda{display:none}
-.dcab{flex:none;display:flex;align-items:center;height:44px;padding:0 0 0 4px}
-.dcab span{flex:1;min-width:0;font-size:22px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.dlista{flex:1 1 auto;min-height:0;margin-top:8px;display:flex;flex-direction:column;gap:3px;overflow-y:auto;scrollbar-width:none}
-.dlista::-webkit-scrollbar{display:none}
-.dlista .ev{cursor:default}
-.dlista .ev b{white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
 .xb{width:34px;height:34px;border-radius:17px;background:var(--c3);display:flex;align-items:center;justify-content:center;flex:none}
 .xb svg{fill:var(--on)}
 
@@ -1979,7 +2280,8 @@ button:disabled{opacity:.3;cursor:default}
 .aviso:empty{display:none}.aviso svg{fill:var(--warn)}
 .nb{width:34px;height:34px;border-radius:17px;background:var(--c3);display:flex;align-items:center;justify-content:center;flex:none;margin-left:5px}
 .nb svg{fill:var(--on)}
-.nb.lv{background:none;width:30px;margin-left:2px}.nb.lv svg{fill:var(--onv)}
+.nb.lv{background:none;width:30px;margin-left:2px;position:relative}.nb.lv svg{fill:var(--onv)}
+#bdef.novo::after{content:"";position:absolute;top:3px;right:2px;width:8px;height:8px;border-radius:4px;background:var(--pri)}   /* ha versao nova */
 .gira svg{-webkit-animation:gira 1s linear infinite;animation:gira 1s linear infinite}
 @-webkit-keyframes gira{to{-webkit-transform:rotate(360deg)}}@keyframes gira{to{transform:rotate(360deg)}}
 .sem{display:flex;flex:none;margin:4px 0 2px}
@@ -2060,6 +2362,41 @@ button:disabled{opacity:.3;cursor:default}
 .acoes{display:flex;align-items:center;justify-content:flex-end;align-self:stretch;margin-top:14px}
 .acoes .btxt{margin-right:auto}
 
+/* Definicoes: grupos de linhas, como nas definicoes do Pixel */
+.defs{flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:none;padding-bottom:4px}
+.defs::-webkit-scrollbar{display:none}
+.dsec{font-size:13px;font-weight:600;color:var(--pri);margin:16px 0 7px 8px}
+.dsec:first-child{margin-top:4px}
+.dg{display:flex;flex-direction:column;gap:3px}
+.dr{display:flex;align-items:center;min-height:54px;padding:7px 8px 7px 16px;background:var(--c3);border-radius:6px}
+.dg .dr:first-child{border-top-left-radius:18px;border-top-right-radius:18px}
+.dg .dr:last-child{border-bottom-left-radius:18px;border-bottom-right-radius:18px}
+.dr.lk{cursor:pointer}
+.dtx{flex:1;min-width:0;margin-right:10px}
+.dtx b{display:block;font-size:15px;font-weight:500;line-height:1.25}
+.dtx small{display:block;font-size:12.5px;line-height:1.3;color:var(--onv);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
+.dtx code{font:11.5px "Roboto Mono",monospace;color:var(--on)}
+.stp{display:flex;align-items:center;flex:none}
+.stp button{width:34px;height:34px;border-radius:17px;background:var(--c4);display:flex;align-items:center;justify-content:center;touch-action:none}
+.stp button svg{fill:var(--on);pointer-events:none}.stp button:active{background:var(--out)}
+.stp span{min-width:62px;text-align:center;font-size:15px;font-weight:600;font-feature-settings:"tnum"}
+.din{flex:0 1 150px;min-width:0;height:38px;border:0;border-radius:12px;background:var(--c4);color:var(--on);padding:0 12px;
+     font:inherit;font-size:15px;outline:none;-webkit-user-select:text;user-select:text}
+.din:focus{box-shadow:inset 0 0 0 2px var(--pri)}
+.dmais{display:flex;align-items:center;color:var(--pri);font-weight:600;font-size:15px}
+.dmais svg{fill:var(--pri);margin-right:8px}
+.chips{display:flex;flex-wrap:wrap;margin:-3px}
+.chip{height:32px;padding:0 12px;margin:3px;border-radius:10px;border:1px solid var(--out);font-size:13.5px;color:var(--onv)}
+.chip.on{background:var(--secc);border-color:var(--secc);color:var(--onsecc)}
+.vl.erro{color:var(--err,#FFB4AB)}
+.bton{height:36px;padding:0 16px;border-radius:18px;background:var(--c4);color:var(--on);font-size:14px;font-weight:600;flex:none;display:flex;align-items:center}
+.bton svg{fill:var(--on);margin-right:6px}.bton.pri{background:var(--pri);color:var(--onpri)}.bton.pri svg{fill:var(--onpri)}
+.dr.nova{background:var(--azc)}.dr.nova .dtx b{color:var(--onpric)}
+.dtx b svg{display:inline-block;vertical-align:-4px;margin-right:10px;fill:var(--onv)}
+.ord{display:flex;flex:none;margin-right:10px}
+.ord button{width:34px;height:34px;border-radius:17px;background:var(--c4);display:flex;align-items:center;justify-content:center;margin-left:4px}
+.ord button svg{fill:var(--on)}
+
 /* Despertador a tocar: ocupa o ecra todo */
 .toque{position:fixed;top:0;left:0;right:0;bottom:0;z-index:20;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center}
 .tq-ic{width:72px;height:72px;border-radius:36px;background:var(--pric);display:flex;align-items:center;justify-content:center;
@@ -2073,7 +2410,7 @@ button:disabled{opacity:.3;cursor:default}
 
 /* ---------- Modo descanso (painel sem ligacao): so a hora e o dia ---------- */
 .descanso #app{grid-template-columns:1fr}
-.descanso .palco,.descanso .agenda,.descanso .atalhos,.descanso .clima,.descanso .diaq{display:none!important}
+.descanso .palco,.descanso .agenda,.descanso .atalhos,.descanso .clima{display:none!important}
 .descanso .topo{display:flex!important}
 .descanso .esq{justify-content:center;align-items:center}
 .descanso .lado{flex:none;justify-content:center;margin-left:30px}
@@ -2085,13 +2422,17 @@ button:disabled{opacity:.3;cursor:default}
   .vbt{width:30px;height:30px}.alh b{font-size:24px}.al{padding:5px 10px 5px 16px}
   .st{height:24px}.num{font-size:44px}.dp{font-size:36px}.afalta{margin-top:3px}.dias{margin-top:8px}.dia{width:30px;height:30px}
   .acoes{margin-top:8px}.bfil{height:36px}.btxt{height:34px}
+  .dr{min-height:48px;padding:5px 8px 5px 14px}.stp button{width:30px;height:30px}.din{height:34px}
   .tq-ic{width:56px;height:56px}.tq-h{font-size:66px;margin-top:10px}.tq-b{margin-top:18px}.tq-b button{height:48px}
   .agenda{margin-top:9px}
   .ev{padding:5px 12px 5px 12px}.ev b{font-size:15px}.ev small{font-size:12px}.ev .cor{height:28px}.fx{font-size:11.5px;padding:5px 8px}
   .msg{padding:8px 14px 9px}
+  .pcl{padding:5px 8px 5px 10px}.pcl .pci{width:36px;height:36px;margin-right:10px}.pcl .tx b{font-size:15px}.pcl .tx small{font-size:12px}
+  .pcl .bton{height:32px;padding:0 12px}
+  body:not(.comjogo) .pcl .pci{width:48px;height:48px}body:not(.comjogo) .pcl .tx b{font-size:18px}body:not(.comjogo) .pcl .bton{height:40px}
   .jogo{padding:5px 12px 6px}.je{font-size:14.5px}.js{font-size:19px}.js.hora{font-size:16.5px}.jsub{font-size:11.5px;margin-top:1px}
   .n{width:28px;height:28px;line-height:28px;font-size:13.5px}.pts{height:4px}.pts i{width:4px;height:4px}
-  .mcab,.vcab{height:36px}.nb,.xb{width:30px;height:30px}.dcab{height:38px}.dcab span{font-size:19px}
+  .mcab,.vcab{height:36px}.nb,.xb{width:30px;height:30px}
   .pci{width:58px;height:58px}.pce{font-size:20px;margin-top:10px}.ligar{height:42px;margin-top:12px}
   .ghst{margin-top:10px}.ghst div{padding:6px 10px 7px}.ghst b{font-size:17px}
 }
@@ -2116,13 +2457,12 @@ button:disabled{opacity:.3;cursor:default}
       </div>
     </div>
     <div id="agenda" class="agenda"><section id="jogo" class="it jogo v"></section><div id="evs" class="evs"></div></div>
-    <div id="dia" class="diaq"></div>
   </section>
 
   <section class="palco">
     <div id="mesq" class="mes">
       <div class="mcab"><button id="mtit">&nbsp;</button><span id="est" class="aviso"></span>
-        <button id="rb" class="nb lv" aria-label="Atualizar agora"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg></button>
+        <button id="bdef" class="nb lv" aria-label="Definições"><svg width="20" height="20" viewBox="0 0 24 24"><path d="M19.14 12.94c.04-.3.06-.61.06-.94 0-.32-.02-.64-.07-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.488.488 0 0 0-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94l-.36-2.54a.484.484 0 0 0-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87c-.12.21-.08.47.12.61l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
         <button id="ant" class="nb" aria-label="Mês anterior"><svg width="22" height="22" viewBox="0 0 24 24"><path d="M15.4 7.4 14 6l-6 6 6 6 1.4-1.4L10.8 12z"/></svg></button>
         <button id="seg" class="nb" aria-label="Mês seguinte"><svg width="22" height="22" viewBox="0 0 24 24"><path d="M10 6 8.6 7.4 13.2 12l-4.6 4.6L10 18l6-6z"/></svg></button></div>
       <div class="sem"><span>S</span><span>T</span><span>Q</span><span>Q</span><span>S</span><span>S</span><span>D</span></div>
@@ -2164,7 +2504,7 @@ function paisagem(){return innerWidth>=innerHeight;}
 /* estado da pagina */
 var S={ver:__VERSAO__,rev:-1,evs:[],idx:{},cal:null,mes:null,sel:null,vista:null,toque:0,falhas:0,ecra:undefined,
        min:'',dia:'',pc:'',pcp:null,tempo:'',gh:null,grev:-1,ghDias:[],ghDica:0,ghFoto:undefined,fut:null,
-       al:null,alK:'',alEd:null,alT:0};
+       al:null,alK:'',alEd:null,alT:0,def:null,defEq:null,botoes:['pc','github','alarme']};
 /* sel: dia escolhido no calendario (a lista do dia fica a esquerda) | vista: 'pc' ou 'github' (no lugar do mes) */
 
 /* ================= icones ================= */
@@ -2200,12 +2540,14 @@ function ajustarRelogio(){   /* o maior tamanho que deixa espaco para a agenda (
   else if(!paisagem())fs=Math.min(150,W*0.36);
   else fs=(H-28-(baixo?9:12)-(baixo?96:108))/1.64;
   R.style.fontSize=fs+'px';
-  if(!emDescanso()&&paisagem()){max=$('.esq').clientWidth-(baixo?156:166);w=R.offsetWidth;
+  var nb=S.botoes.length,lb=16+Math.max(baixo?140:150,nb*(baixo?48:52)-6);   /* largura do lado: data, tempo e botoes */
+  if(!emDescanso()&&paisagem()){max=$('.esq').clientWidth-lb;w=R.offsetWidth;
     if(w>max)R.style.fontSize=Math.max(40,fs*max/w)+'px';}
   desenharAgenda();}
 function modoDescanso(sim){if(sim===emDescanso())return;document.body.classList.toggle('descanso',sim);ajustarRelogio();}
 function relogio(){var d=new Date(),h=hm(d);
-  var preso=S.vista==='pc'&&S.pcp&&S.pcp.a_ligar;           /* enquanto o PC liga, a vista fica aberta */
+  var preso=(S.vista==='pc'&&S.pcp&&S.pcp.a_ligar)||(document.activeElement&&document.activeElement.tagName==='INPUT');
+  /* enquanto o PC liga, ou enquanto escreves numa definicao, a vista fica aberta */
   if(S.toque&&Date.now()-S.toque>60000&&!preso){S.toque=0;  /* 1 minuto sem toques: volta ao inicio */
     if(S.sel||S.vista||(S.mes&&+S.mes!==+inicioMes(d))){voltar();}}
   if(h===S.min)return;
@@ -2213,7 +2555,7 @@ function relogio(){var d=new Date(),h=hm(d);
   var k=chave(d);
   if(k!==S.dia){S.dia=k;$('#dsem').textContent=DS[d.getDay()];$('#ddia').textContent=d.getDate()+' de '+ML[d.getMonth()];
     S.mes=null;desenharMes();}
-  desenharAgenda();if(S.vista==='pc'||(S.vista==='alarme'&&!S.alEd))desenharVista();}
+  desenharAgenda();if(S.vista==='alarme'&&!S.alEd)desenharVista();}
 
 /* ================= tempo ================= */
 function desenharTempo(t){var k=JSON.stringify(t||null);if(k===S.tempo)return;S.tempo=k;
@@ -2225,23 +2567,25 @@ function desenharTempo(t){var k=JSON.stringify(t||null);if(k===S.tempo)return;S.
 function pcLigado(p){return !!(p&&p.ligado===true);}
 function desenharPC(p){var k=JSON.stringify(p);if(k===S.pc)return;
   if(S.pcp&&S.pcp.a_ligar&&pcLigado(p)&&S.vista==='pc')S.toque=Date.now();   /* acabou de ligar: deixa ver mais 1 min */
-  S.pc=k;S.pcp=p;if(S.vista==='pc')desenharVista();}
-function vistaPC(){var p=S.pcp||{},dd,ic=svg(38,P_PC);
-  var bloco=function(cls,tit,sub,extra){return '<div class="pc"><div class="pci '+cls+'">'+ic+'</div><div class="pce">'+tit+'</div>'
-    +(sub?'<div class="pcs">'+sub+'</div>':'')+(extra||'')+'</div>';};
-  if(p.a_ligar)return bloco('anda','A ligar…','Pode demorar até um minuto');
-  if(p.ligado===true){dd=p.desde?new Date(p.desde):null;return bloco('lig','Ligado',dd?'Desde as '+hm(dd):'');}
-  if(p.ligado==null&&!p.sem_rede)return bloco('','A procurar…','');
-  var t=p.sem_rede?'Sem rede':'Desligado',s=p.sem_rede?'Não consigo ver o PC na rede':'';
-  if(p.pode_ligar)return bloco('',t,s,'<button class="ligar" data-ligar="1">'+ICO_LIGAR+'Ligar</button>');
-  return bloco('',t,s,'<div class="qmsg">Para o ligares daqui, corre no Termux<br><code>python painel.py --ligar &lt;MAC&gt;</code></div>');}
+  S.pc=k;S.pcp=p;if(S.vista==='pc')desenharAgenda();}
+function linhaPC(){var p=S.pcp||{},v=p.visto?new Date(p.visto):null,vt=v?'visto às '+hm(v):'',dd;
+  /* o computador fica no lugar dos proximos eventos (volta a tocar no botao, ou espera 1 min) */
+  var linha=function(cls,tit,sub,dir){return '<div class="it pcl"><div class="pci '+cls+'">'+svg(24,P_PC)+'</div>'
+    +'<div class="tx"><b>'+tit+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</div>'+(dir||'')+'</div>';};
+  if(S.pcErro)return linha('','Não consegui ligar',esc(S.pcErro));
+  if(p.a_ligar)return linha('anda','A ligar…','Pode demorar até um minuto');
+  if(p.ligado===true){dd=p.desde?new Date(p.desde):null;return linha('lig','Ligado',dd?'Desde as '+hm(dd)+(vt?' · '+vt:''):vt.charAt(0).toUpperCase()+vt.slice(1));}
+  if(p.ligado==null&&!p.sem_rede)return linha('','A procurar…','');
+  var t=p.sem_rede?'Sem rede':'Desligado',sb=p.sem_rede?'Não consigo ver o PC na rede':vt.charAt(0).toUpperCase()+vt.slice(1);
+  if(p.pode_ligar)return linha('',t,sb,'<button class="bton pri" data-ligar="1">'+ICO_LIGAR+'Ligar</button>');
+  return linha('',t,'Para o ligares daqui: <code>python painel.py --ligar &lt;MAC&gt;</code>');}
 
 /* ================= futebol ================= */
 function jogoDoMomento(){var js=(S.fut&&S.fut.jogos)||[],i;          /* em direto > o proximo de hoje > o ultimo */
   for(i=0;i<js.length;i++)if(js[i].estado==='in')return js[i];
   for(i=0;i<js.length;i++)if(js[i].estado==='pre')return js[i];
   return js.length?js[js.length-1]:null;}
-function desenharJogo(f){if(f)S.fut=f;var el=$('#jogo'),j=jogoDoMomento(),ver=!!j&&!S.sel;
+function desenharJogo(f){if(f)S.fut=f;var el=$('#jogo'),j=jogoDoMomento(),ver=!!j;
   document.body.classList.toggle('comjogo',ver);
   if(ver){var nos=function(t){return t.id===j.seguida?' nos':'';},meio,sub,d;
     if(j.estado==='pre'){d=new Date(j.inicio);meio='<span class="js hora">'+(j.hora_certa?hm(d):'Hoje')+'</span>';
@@ -2350,9 +2694,16 @@ function msgLinha(cls,tit,msg){return '<div class="it msg'+(cls?' '+cls:'')+'"><
 function cantos(box){var its=box.querySelectorAll('.it'),vis=[],i;   /* lista em blocos: so o primeiro e o ultimo bem redondos */
   for(i=0;i<its.length;i++){its[i].classList.remove('pri','ult');if(!its[i].classList.contains('v'))vis.push(its[i]);}
   if(vis.length){vis[0].classList.add('pri');vis[vis.length-1].classList.add('ult');}}
-function desenharAgenda(){var c=S.cal,agora=new Date(),h='';
-  document.body.classList.toggle('comdia',!!S.sel);
-  if(S.sel)return desenharDia(agora);
+function desenharAgenda(){var c=S.cal,agora=new Date(),h='',A=$('#agenda');
+  if(S.vista==='pc'){$('#evs').innerHTML=linhaPC();A.removeAttribute('data-dia');return encaixarAgenda();}
+  if(S.sel){var dia=dloc(S.sel),l=S.idx[S.sel]||[],r=difDias(dia,agora)===-1?'Ontem':rotulo(dia);
+    /* dia escolhido no calendario: os eventos desse dia no lugar dos proximos (volta a tocar no dia, ou espera 1 min) */
+    if(!l.length)h=msgLinha('','Sem eventos',esc(rotuloDia(dia)));
+    l.forEach(function(x){var ag=aDecorrer(x,agora);
+      h+=linhaEv(x,r+' · '+horario(x,dia)+(x.l?' · '+x.l:''),ag?'agora':'',ag?' agora':(acabou(x,agora)?' passou':''));});
+    if(A.getAttribute('data-dia')!==S.sel)A.scrollTop=0;A.setAttribute('data-dia',S.sel);
+    $('#evs').innerHTML=h;return encaixarAgenda();}
+  A.removeAttribute('data-dia');
   if(!c)h='';
   else if(!c.configurado)h=msgLinha('','Liga o Google Calendar','No Termux: <code>python painel.py --calendario</code>');
   else if(!S.evs.length&&c.ok===false&&!c.t)h=msgLinha('erro','Calendário indisponível',esc(c.erro||''));
@@ -2362,28 +2713,21 @@ function desenharAgenda(){var c=S.cal,agora=new Date(),h='';
     l.forEach(function(p){h+=proximaLinha(p.x,p.k,agora);});}
   $('#evs').innerHTML=h;encaixarAgenda();}
 function encaixarAgenda(){var A=$('#agenda'),E=$('#evs');A.classList.remove('aperta','rola');
-  if(paisagem()&&!emDescanso()){   /* mostra so as linhas que cabem inteiras */
+  if(S.sel||S.vista==='pc'){if(A.scrollHeight>A.clientHeight+1)A.classList.add('rola');}     /* o dia mostra tudo: desliza se nao couber */
+  else if(paisagem()&&!emDescanso()){   /* mostra so as linhas que cabem inteiras */
     while(A.scrollHeight>A.clientHeight+1&&E.children.length>1)E.removeChild(E.lastElementChild);
     if(A.scrollHeight>A.clientHeight+1)A.classList.add(E.querySelector('.msg')?'rola':'aperta');}
   else while(E.children.length>3)E.removeChild(E.lastElementChild);
   cantos(A);}
-function desenharDia(agora){var dia=dloc(S.sel),l=S.idx[S.sel]||[],h='',D=$('#dia');
-  if(!l.length)h=msgLinha('','Sem eventos neste dia');
-  l.forEach(function(x){var ag=aDecorrer(x,agora);
-    h+=linhaEv(x,horario(x,dia)+(x.l?' · '+x.l:''),ag?'agora':'',ag?' agora':(acabou(x,agora)?' passou':''));});
-  D.innerHTML='<div class="dcab"><span>'+esc(rotuloDia(dia))+'</span><button class="xb" data-fechar="1" aria-label="Fechar">'+ICO_X+'</button></div>'
-    +'<div class="dlista">'+h+'</div>';
-  cantos(D);}
 
 /* ================= vista da direita (computador / GitHub no lugar do mes) ================= */
 function painelAberto(titulo,corpo,lado,extra){var V=$('#vista');mostra($('#mesq'),false);mostra(V,true);
   V.innerHTML='<div class="vcab"><span class="vt">'+esc(titulo)+'</span><span class="vl">'+esc(lado||'')+'</span>'+(extra||'')
     +'<button class="xb" data-fechar="1" aria-label="Fechar">'+ICO_X+'</button></div><div class="vcorpo">'+corpo+'</div>';}
 function desenharVista(){
-  if(S.vista==='pc'){var v=S.pcp&&S.pcp.visto?new Date(S.pcp.visto):null;
-    return painelAberto('Computador',vistaPC(),v&&!(S.pcp&&S.pcp.a_ligar)?'visto às '+hm(v):'');}
   if(S.vista==='github')return vistaGitHub();
   if(S.vista==='alarme')return S.alEd?vistaEditor():vistaAlarmes();
+  if(S.vista==='def')return S.defEq?vistaEquipa():vistaDefinicoes();
   var V=$('#vista');if(!V.classList.contains('v')){mostra(V,false);V.innerHTML='';mostra($('#mesq'),true);}}
 function desenharQuadro(){desenharAgenda();desenharVista();}
 
@@ -2476,6 +2820,172 @@ function bipes(sim){if(!sim){if(som){clearInterval(som.t);try{som.c.close();}cat
 $('#tqp').onclick=function(){mostra($('#toque'),false);bipes(false);pedirAlarme('/api/alarmes/parar',{adiar:false});};
 $('#tqa').onclick=function(){mostra($('#toque'),false);bipes(false);pedirAlarme('/api/alarmes/parar',{adiar:true});};
 
+/* ================= botoes (quais e por que ordem: nas Definicoes) ================= */
+var BOT={pc:{el:'#bpc',vista:'pc',p:P_PC},github:{el:'#bgh',vista:'github',
+  p:'M16.9 11a5 5 0 0 0-9.8 0H2v2h5.1a5 5 0 0 0 9.8 0H22v-2h-5.1zM12 15c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3z'},
+  alarme:{el:'#bal',vista:'alarme',p:P_AL}};
+function desenharBotoes(l){if(!l)return;var k=JSON.stringify(l);if(k===S.botoesK)return;S.botoesK=k;S.botoes=l;
+  var A=$('.atalhos'),id;
+  for(id in BOT){var b=$(BOT[id].el);mostra(b,l.indexOf(id)>=0);
+    if(l.indexOf(id)<0&&S.vista===BOT[id].vista){S.vista=null;desenharVista();}}   /* botao escondido: fecha a vista dele */
+  l.forEach(function(i){if(BOT[i])A.appendChild($(BOT[i].el));});                 /* poe-nos pela ordem escolhida */
+  mostra(A,l.length>0);ajustarRelogio();}
+
+/* ================= definicoes ================= */
+var NUM={noite_espera_min:[0,60,1,' min'],pc_verificar_min:[1,60,1,' min'],calendario_min:[5,240,5,' min'],tempo_min:[10,240,10,' min'],
+  meses_agenda:[1,12,1,''],brilho_noite:[1,100,5,' %'],brilho_transicao_min:[0,240,10,' min'],futebol_seg:[3,60,1,' s'],
+  soneca_min:[1,30,1,' min'],alarme_max_min:[1,60,1,' min'],brilho_dia:[5,100,5,' %']};
+var ICO_MENOS=svg(20,'M19 13H5v-2h14v2z'),ICO_MAIS2=svg(20,'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z');
+function hhmm(m){m=((m%1440)+1440)%1440;return p2(Math.floor(m/60))+':'+p2(m%60);}
+function minDe(t){var p=String(t||'00:00').split(':');return (+p[0])*60+(+p[1]);}
+function valorTxt(k){var v=S.def.v[k];if(NUM[k])return v+NUM[k][3];return v||'';}
+function dSec(t){return '<div class="dsec">'+t+'</div>';}
+function dRow(tit,sub,dir,extra){return '<div class="dr'+(extra||'')+'"><div class="dtx"><b>'+tit+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</div>'+(dir||'')+'</div>';}
+function dSw(id,on){return '<button class="sw'+(on?' on':'')+'" data-liga="'+id+'" aria-label="Ligar ou desligar"><i></i></button>';}
+function dStp(k){return '<div class="stp"><button data-num="'+k+',-1" aria-label="Menos">'+ICO_MENOS+'</button><span id="dv_'+k+'">'+esc(valorTxt(k))
+  +'</span><button data-num="'+k+',1" aria-label="Mais">'+ICO_MAIS2+'</button></div>';}
+function dTx(k,ph,extra){return '<input class="din" data-tx="'+k+'" value="'+esc(S.def.v[k]||'')+'" placeholder="'+esc(ph)+'" autocomplete="off" spellcheck="false"'+(extra||'')+'>';}
+var ICO_REFR=svg(18,'M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z');
+function linhaAtualizacao(){var a=S.def.atual||{},inf=(a.info||'').split('|'),hv=a.t?' · visto às '+hm(new Date(a.t)):'';
+  if(!a.modo)return dRow('Atualizações','Escreve o repositório em baixo para o painel ver se há versões novas');
+  if(a.estado==='a_procurar')return dRow('Atualizações','A procurar…');
+  if(a.estado==='a_instalar')return dRow('A atualizar…','O painel reinicia-se sozinho dentro de segundos');
+  if(a.estado==='nova')return dRow('Há uma versão nova',esc(inf[0]+(inf[1]?' · '+inf[1]:'')),
+    '<button class="bton pri" data-instalar="1">Atualizar</button>',' nova');
+  if(a.estado==='erro')return dRow('Não consegui ver se há versões novas',esc(a.erro||''),'<button class="bton" data-procurar="1">Tentar</button>');
+  return dRow(a.estado==='atual'?'Tens a versão mais recente':'Atualizações',a.estado==='atual'?'Pelo GitHub'+hv:'Pelo GitHub',
+    '<button class="bton" data-procurar="1">Procurar</button>');}
+function vistaDefinicoes(){var D=S.def,v,h='',cmd=function(c){return 'No Termux: <code>python painel.py '+c+'</code>';};
+  if(!D)return painelAberto('Definições','<div class="pc"><div class="pcs">A carregar…</div></div>');
+  v=D.v;
+  h+=dSec('Painel')+'<div class="dg">'
+    +dRow('Atualizar os dados','Calendário, tempo e GitHub','<button class="bton" data-refrescar="1">'+ICO_REFR+'Agora</button>')
+    +linhaAtualizacao()
+    +((D.atual||{}).modo!=='git'?dRow('Repositório','No GitHub, onde procurar versões novas',dTx('github_repo','utilizador/nome')):'')
+    +dRow('Versão instalada',esc(D.versao))+'</div>';
+  var lb=v.botoes,nomes={};(D.botoes_todos||[]).forEach(function(x){nomes[x.id]=x.nome;});
+  h+=dSec('Botões')+'<div class="dg">';
+  lb.forEach(function(id,i){h+=dRow(svg(20,BOT[id].p)+esc(nomes[id]),'','<div class="ord">'
+    +'<button data-bmov="'+id+',-1" aria-label="Para cima"'+(i===0?' disabled':'')+'>'+svg(20,'M12 8l-6 6 1.41 1.41L12 10.83l4.59 4.58L18 14z')+'</button>'
+    +'<button data-bmov="'+id+',1" aria-label="Para baixo"'+(i===lb.length-1?' disabled':'')+'>'+svg(20,'M16.59 8.59 12 13.17 7.41 8.59 6 10l6 6 6-6z')+'</button></div>'
+    +dSw('b_'+id,true));});
+  (D.botoes_todos||[]).forEach(function(x){if(lb.indexOf(x.id)<0)h+=dRow(svg(20,BOT[x.id].p)+esc(x.nome),'Escondido',dSw('b_'+x.id,false));});
+  h+='</div>';
+  h+=dSec('Ecrã')+'<div class="dg">'
+    +dRow('Apagar à noite','Se o PC estiver desligado',dSw('noite',!!v.noite_inicio))
+    +(v.noite_inicio?dRow('Das','',dStp('noite_inicio'))+dRow('Até às','',dStp('noite_fim')):'')
+    +dRow('Apagar de dia','Se o PC estiver desligado',dSw('dia',!!v.dia_inicio))
+    +(v.dia_inicio?dRow('Das','',dStp('dia_inicio'))+dRow('Até às','',dStp('dia_fim')):'')
+    +dRow('Esperar','Depois de o PC desligar',dStp('noite_espera_min'))+'</div>';
+  h+=dSec('Brilho')+'<div class="dg">'
+    +dRow('Automático de dia','',dSw('bauto',v.brilho_dia==='auto'))
+    +(v.brilho_dia!=='auto'?dRow('Brilho de dia','',dStp('brilho_dia')):'')
+    +dRow('Baixar ao fim do dia','Desce aos poucos até ao brilho da noite',dSw('tarde',!!v.brilho_inicio))
+    +(v.brilho_inicio?dRow('A partir das','',dStp('brilho_inicio'))+dRow('Brilho da noite','',dStp('brilho_noite'))
+      +dRow('Demora a descer','',dStp('brilho_transicao_min')):'')+'</div>';
+  h+=dSec('Computador')+'<div class="dg">'
+    +dRow('Placa de rede','MAC, para o ligar',dTx('pc_mac','AA:BB:CC:DD:EE:FF'))
+    +dRow('Verificar a cada','IP: '+esc(D.pc_ip||'—'),dStp('pc_verificar_min'))+'</div>';
+  h+=dSec('Tempo')+'<div class="dg">'
+    +dRow('Localidade','',dTx('tempo','Ex.: Porto'))+dRow('Atualizar a cada','',dStp('tempo_min'))+'</div>';
+  h+=dSec('Calendário')+'<div class="dg">';
+  D.calendarios.forEach(function(c,i){h+=dRow('Calendário '+(i+1),esc(c));});
+  h+=dRow(D.calendarios.length?'Juntar outro':'Ligar o Google Calendar','O endereço é secreto: '+cmd('--calendario'))
+    +dRow('Meses que se podem ver','',dStp('meses_agenda'))+dRow('Ler a cada','',dStp('calendario_min'))+'</div>';
+  h+=dSec('GitHub')+'<div class="dg">'
+    +dRow('Utilizador','Token: '+(D.token_gh?'sim':'não')+' · '+cmd('--github token'),dTx('github','o_teu_utilizador'))+'</div>';
+  h+=dSec('Futebol')+'<div class="dg">';
+  v.futebol.forEach(function(e,i){var n=e.ligas.length;
+    h+=dRow(esc(e.nome),n+(n===1?' competição':' competições'),dSw('eq'+i,e.ativo),' lk" data-eq="'+i);});
+  h+=(v.futebol.length<6?'<div class="dr lk" data-eq="-1"><span class="dmais">'+ICO_MAIS2+'Juntar equipa</span></div>':'')
+    +dRow('Em jogo, ver a cada','',dStp('futebol_seg'))+'</div>';
+  h+=dSec('Despertadores')+'<div class="dg">'
+    +dRow('Adiar','',dStp('soneca_min'))+dRow('Calar ao fim de','',dStp('alarme_max_min'))+'</div>';
+  var antes=$('#vista .defs'),topo=antes?antes.scrollTop:0;   /* volta ao mesmo sitio da lista */
+  painelAberto('Definições','<div class="defs">'+h+'</div>','');
+  $('#vista .defs').scrollTop=topo;}
+function vistaEquipa(){var e=S.defEq.e,ch='';
+  S.def.ligas.forEach(function(l){ch+='<button class="chip'+(e.ligas.indexOf(l.slug)>=0?' on':'')+'" data-lg="'+esc(l.slug)+'">'+esc(l.nome)+'</button>';});
+  painelAberto(S.defEq.i>=0?'Equipa':'Nova equipa','<div class="defs">'+dSec('Equipa')+'<div class="dg">'
+    +dRow('Nome','','<input class="din" data-eqc="nome" value="'+esc(e.nome)+'" placeholder="Ex.: Benfica" autocomplete="off">')
+    +dRow('Número na ESPN','No endereço da equipa (…/id/437/…)',
+      '<input class="din" data-eqc="id" value="'+esc(e.id)+'" placeholder="Ex.: 437" inputmode="numeric" autocomplete="off">')+'</div>'
+    +dSec('Competições')+'<div class="chips">'+ch+'</div>'
+    +'<div class="acoes">'+(S.defEq.i>=0?'<button class="btxt" data-eqapagar="1">Apagar</button>':'')
+    +'<button class="bfil" data-eqguardar="1">Guardar</button></div></div>','');}
+function avisoDef(t,erro){var l=$('#vista .vl');if(!l)return;l.textContent=t;l.classList.toggle('erro',!!erro);
+  clearTimeout(S.defAv);S.defAv=setTimeout(function(){var m=$('#vista .vl');if(m){m.textContent='';m.classList.remove('erro');}},erro?7000:2500);}
+var pendDef={},tDef=0;
+function guardarDef(o,redesenhar,ja){var k;for(k in o)pendDef[k]=o[k];clearTimeout(tDef);   /* junta os toques seguidos num so pedido */
+  tDef=setTimeout(function(){var d=pendDef;pendDef={};
+    fetch('/api/definicoes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d)})
+      .then(function(r){return r.json();}).then(function(r){
+        if(!r.v){avisoDef(r.erro||'Não consegui guardar',true);return;}
+        var ok=r.ok,erro=r.erro;delete r.ok;delete r.erro;S.def=r;
+        if(!ok){if(S.vista==='def'&&!S.defEq)vistaDefinicoes();avisoDef(erro,true);return;}
+        if(redesenhar&&S.vista==='def'&&!S.defEq)vistaDefinicoes();
+        avisoDef('Guardado');setTimeout(atualizar,1500);if('github_repo' in d)setTimeout(function(){seguirAtualizacao(0);},400);})
+      .catch(function(){avisoDef('Sem ligação ao painel',true);});},ja?0:700);}
+function carregarDef(){fetch('/api/definicoes').then(function(r){return r.json();}).then(function(r){S.def=r;
+  if(S.vista==='def'&&!S.defEq)vistaDefinicoes();}).catch(function(){});}
+function passoDef(k,d){var v=S.def.v,n,c;tocou();
+  if(NUM[k]){c=NUM[k];n=(k==='brilho_dia'&&v[k]==='auto')?60:+v[k];n=Math.max(c[0],Math.min(c[1],n+d*c[2]));
+    if(k!=='brilho_dia'&&n%c[2]&&c[2]>1)n=Math.round(n/c[2])*c[2];v[k]=n;}
+  else v[k]=hhmm(minDe(v[k])+d*15);                       /* horas: de 15 em 15 min */
+  var el=$('#dv_'+k);if(el)el.textContent=valorTxt(k);var o={};o[k]=v[k];guardarDef(o);}
+var repD=0;
+$('#vista').addEventListener('pointerdown',function(e){var b=e.target.closest?e.target.closest('[data-num]'):null;if(!b)return;
+  e.preventDefault();clearTimeout(repD);var p=b.getAttribute('data-num').split(','),k=p[0],d=+p[1];passoDef(k,d);
+  repD=setTimeout(function r(){passoDef(k,d);repD=setTimeout(r,110);},450);});
+['pointerup','pointercancel'].forEach(function(t){document.addEventListener(t,function(){clearTimeout(repD);});});
+$('#vista').addEventListener('change',function(e){var t=e.target;if(!t.getAttribute||!S.def)return;
+  var k=t.getAttribute('data-tx');if(!k)return;var o={};o[k]=t.value.trim();S.def.v[k]=o[k];avisoDef('A guardar…');guardarDef(o,true,true);});
+$('#vista').addEventListener('keydown',function(e){if(e.key==='Enter'&&e.target.blur)e.target.blur();});   /* Concluido = guardar */
+$('#vista').addEventListener('input',function(e){tocou();var t=e.target,c=t.getAttribute&&t.getAttribute('data-eqc');
+  if(c&&S.defEq)S.defEq.e[c]=t.value.trim();});
+var tAtual=0;
+function seguirAtualizacao(n){clearTimeout(tAtual);      /* enquanto procura/instala, pergunta de 1,5 em 1,5 s */
+  fetch('/api/atualizacao').then(function(r){return r.json();}).then(function(a){if(!S.def)return;S.def.atual=a;
+    $('#bdef').classList.toggle('novo',a.estado==='nova');
+    if(S.vista==='def'&&!S.defEq)vistaDefinicoes();
+    if((a.estado==='a_procurar'||a.estado==='a_instalar')&&n<60)tAtual=setTimeout(function(){seguirAtualizacao(n+1);},1500);})
+    .catch(function(){if(n<60)tAtual=setTimeout(function(){seguirAtualizacao(n+1);},3000);});}   /* a reiniciar: tenta outra vez */
+function pedirAtualizacao(acao){tocou();
+  fetch('/api/atualizacao',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({acao:acao})})
+    .then(function(r){return r.json();}).then(function(a){S.def.atual=a;vistaDefinicoes();seguirAtualizacao(0);
+      if(acao==='instalar'){var tI=setInterval(atualizar,2500);setTimeout(function(){clearInterval(tI);},90000);}})   /* recarrega mal o painel volte */
+    .catch(function(){avisoDef('Sem ligação ao painel',true);});}
+function cliqueDefinicoes(e){var t=function(s){return e.target.closest(s);},b,v=S.def&&S.def.v;if(!v)return false;
+  if((b=t('[data-refrescar]'))){tocou();b.classList.add('gira');fetch('/api/calendario/atualizar',{method:'POST'}).catch(function(){});
+    avisoDef('A atualizar…');setTimeout(atualizar,1500);setTimeout(atualizar,5000);
+    setTimeout(function(){b.classList.remove('gira');avisoDef('Atualizado');atualizar();},9000);return true;}
+  if(t('[data-procurar]')){pedirAtualizacao('procurar');return true;}
+  if((b=t('[data-bmov]'))){var pm=b.getAttribute('data-bmov').split(','),l3=v.botoes.slice(),a=l3.indexOf(pm[0]),z=a+(+pm[1]);tocou();
+    if(a<0||z<0||z>=l3.length)return true;l3.splice(a,1);l3.splice(z,0,pm[0]);v.botoes=l3;desenharBotoes(l3);
+    vistaDefinicoes();guardarDef({botoes:l3});return true;}
+  if(t('[data-instalar]')){pedirAtualizacao('instalar');return true;}
+  if((b=t('[data-liga]'))){var id=b.getAttribute('data-liga'),o={};tocou();
+    if(id==='noite'){o.noite_inicio=v.noite_inicio?null:'23:30';o.noite_fim=v.noite_inicio?null:'07:30';}
+    else if(id==='dia'){o.dia_inicio=v.dia_inicio?null:'08:00';o.dia_fim=v.dia_inicio?null:'17:00';}
+    else if(id==='tarde')o.brilho_inicio=v.brilho_inicio?null:'21:00';
+    else if(id==='bauto')o.brilho_dia=v.brilho_dia==='auto'?60:'auto';
+    else if(id.indexOf('b_')===0){var bi=id.slice(2),bl=v.botoes.slice(),bp=bl.indexOf(bi);
+      if(bp>=0)bl.splice(bp,1);else bl.push(bi);o.botoes=bl;desenharBotoes(bl);}
+    else if(id.indexOf('eq')===0){var i=+id.slice(2),l=JSON.parse(JSON.stringify(v.futebol));l[i].ativo=!l[i].ativo;o.futebol=l;}
+    for(var k in o)v[k]=o[k];vistaDefinicoes();guardarDef(o,true,true);return true;}
+  if((b=t('[data-eq]'))){var j=+b.getAttribute('data-eq'),x=j>=0?v.futebol[j]:{id:'',nome:'',ligas:[],ativo:true};tocou();
+    S.defEq={i:j,e:JSON.parse(JSON.stringify(x))};desenharVista();return true;}
+  if((b=t('[data-lg]'))){var g=b.getAttribute('data-lg'),L=S.defEq.e.ligas,q=L.indexOf(g);tocou();
+    if(q>=0)L.splice(q,1);else L.push(g);b.classList.toggle('on',q<0);return true;}
+  if(t('[data-eqguardar]')||t('[data-eqapagar]')){var l2=JSON.parse(JSON.stringify(v.futebol)),E=S.defEq;tocou();
+    if(t('[data-eqapagar]'))l2.splice(E.i,1);else if(E.i>=0)l2[E.i]=E.e;else l2.push(E.e);
+    fetch('/api/definicoes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({futebol:l2})})
+      .then(function(r){return r.json();}).then(function(r){if(!r.ok){avisoDef(r.erro||'Não consegui guardar',true);return;}
+        delete r.ok;delete r.erro;S.def=r;
+        S.defEq=null;desenharVista();avisoDef('Guardado');setTimeout(atualizar,1500);})
+      .catch(function(){avisoDef('Sem ligação ao painel',true);});return true;}
+  return false;}
+
 /* ================= mes ================= */
 function limitesMes(){var a=inicioMes(new Date()),n=S.cal?S.cal.meses:3;
   return [new Date(a.getFullYear(),a.getMonth()-1,1),new Date(a.getFullYear(),a.getMonth()+n,1)];}
@@ -2495,17 +3005,16 @@ function desenharMes(){
   var lim=limitesMes();$('#ant').disabled=m<=lim[0];$('#seg').disabled=m>=lim[1];}
 function estadoCab(){var c=S.cal,e=$('#est'),t='';
   if(c&&c.configurado&&c.ok===false&&(S.evs.length||c.t))t='Sem ligação ao Google: '+(c.erro||'');
-  e.innerHTML=t?ICO_NUVEM:'';e.title=t;
-  $('#rb').className='nb lv'+(c&&c.a_ler?' gira':'');}
+  e.innerHTML=t?ICO_NUVEM:'';e.title=t;}
 
 /* ================= toques ================= */
 function tocou(){S.toque=Date.now();}
 function botoes(){$('#bpc').classList.toggle('ativo',S.vista==='pc');$('#bgh').classList.toggle('ativo',S.vista==='github');
   $('#bal').classList.toggle('ativo',S.vista==='alarme');
   desenharJogo();}
-function voltar(){S.sel=null;S.vista=null;S.alEd=null;S.mes=null;S.toque=0;botoes();desenharMes();desenharQuadro();}
-function fechar(){S.sel=null;S.vista=null;S.alEd=null;botoes();desenharMes();desenharQuadro();}
-function abrir(v){tocou();S.vista=S.vista===v?null:v;S.alEd=null;if(S.sel){S.sel=null;desenharMes();}botoes();desenharQuadro();}
+function voltar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();S.mes=null;S.toque=0;botoes();desenharMes();desenharQuadro();}
+function fechar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;botoes();desenharMes();desenharQuadro();}
+function abrir(v){tocou();S.vista=S.vista===v?null:v;S.alEd=null;S.defEq=null;if(S.sel){S.sel=null;desenharMes();}botoes();desenharQuadro();}
 function escolherDia(k){tocou();var d=dloc(k);S.sel=(S.sel===k)?null:k;S.vista=null;botoes();
   if(d.getMonth()!==S.mes.getMonth()||d.getFullYear()!==S.mes.getFullYear()){
     var lim=limitesMes(),m=inicioMes(d);if(m>=lim[0]&&m<=lim[1])S.mes=m;}
@@ -2515,33 +3024,32 @@ $('#bpc').onclick=function(){abrir('pc');
     setTimeout(atualizar,12000);setTimeout(atualizar,33000);}};
 $('#bgh').onclick=function(){abrir('github');};
 $('#bal').onclick=function(){abrir('alarme');};
+$('#bdef').onclick=function(){abrir('def');carregarDef();};
 $('#grelha').onclick=function(e){var b=e.target.closest?e.target.closest('.dd'):null;if(b)escolherDia(b.getAttribute('data-k'));};
-$('#evs').onclick=function(e){var r=e.target.closest?e.target.closest('[data-k]'):null;if(r)escolherDia(r.getAttribute('data-k'));};
+$('#evs').onclick=function(e){if(!e.target.closest)return;if(e.target.closest('[data-ligar]')){ligarPC();return;}
+  var r=e.target.closest('[data-k]');if(r)escolherDia(r.getAttribute('data-k'));};
 function mudarMes(n){tocou();var m=S.mes,lim=limitesMes(),x=new Date(m.getFullYear(),m.getMonth()+n,1);
   if(x<lim[0]||x>lim[1])return;S.mes=x;desenharMes();}
 $('#ant').onclick=function(){mudarMes(-1);};$('#seg').onclick=function(){mudarMes(1);};
 $('#mtit').onclick=voltar;
-$('#dia').onclick=function(e){if(e.target.closest&&e.target.closest('[data-fechar]'))fechar();};
 $('#vista').onclick=function(e){if(!e.target.closest)return;
-  if(e.target.closest('[data-fechar]')){if(S.alEd){S.alEd=null;tocou();desenharVista();}else fechar();return;}   /* no editor, o X volta a lista */
+  if(e.target.closest('[data-fechar]')){if(S.alEd||S.defEq){S.alEd=null;S.defEq=null;tocou();desenharVista();}else fechar();return;}   /* nos editores, o X volta a lista */
   if(S.vista==='alarme'&&cliqueAlarmes(e))return;
-  if(e.target.closest('[data-ligar]')){ligarPC();return;}
+  if(S.vista==='def'&&cliqueDefinicoes(e))return;
   var q=e.target.closest('[data-g]');if(q){tocou();dicaGitHub(q.getAttribute('data-g'));}};
-function ligarPC(){tocou();if(S.pcp){S.pcp.a_ligar=true;S.pc='';}desenharVista();   /* responde logo, sem esperar */
+function ligarPC(){tocou();S.pcErro='';if(S.pcp){S.pcp.a_ligar=true;S.pc='';}desenharAgenda();   /* responde logo, sem esperar */
   fetch('/api/pc/ligar',{method:'POST'}).then(function(r){return r.json();}).then(function(r){
-    if(!r.ok){if(S.pcp){S.pcp.a_ligar=false;S.pc='';}
-      painelAberto('Computador','<div class="pc"><div class="pce">Não consegui ligar</div><div class="pcs">'+esc(r.erro||'')+'</div></div>');}
+    if(!r.ok){if(S.pcp){S.pcp.a_ligar=false;S.pc='';}S.pcErro=r.erro||'Erro desconhecido';desenharAgenda();
+      setTimeout(function(){S.pcErro='';desenharAgenda();},10000);}
   }).catch(function(){}).then(function(){setTimeout(atualizar,800);});}
-$('#rb').onclick=function(){$('#rb').className='nb lv gira';
-  fetch('/api/calendario/atualizar',{method:'POST'}).catch(function(){});
-  setTimeout(atualizar,1500);setTimeout(atualizar,5000);setTimeout(atualizar,12000);};
 
 /* ================= dados: um pedido a cada 30 s (os eventos e o GitHub so vem quando mudam) ================= */
 var aPedir=false;
 function atualizar(){if(aPedir)return;aPedir=true;
   fetch('/api/tudo?rev='+S.rev+'&grev='+S.grev).then(function(r){return r.json()}).then(function(r){aPedir=false;
     if(r.versao!==S.ver){location.reload();return;}
-    S.falhas=0;modoDescanso(false);desenharPC(r.pc);desenharGitHub(r.github);desenharTempo(r.tempo);
+    S.falhas=0;modoDescanso(false);$('#bdef').classList.toggle('novo',!!r.atualizacao);
+    if(!pendDef.botoes)desenharBotoes(r.botoes);desenharPC(r.pc);desenharGitHub(r.github);desenharTempo(r.tempo);
     if(r.futebol&&(!S.fut||r.futebol.rev!==S.fut.rev))desenharJogo(r.futebol);
     desenharAlarmes(r.alarmes);
     vigiarJogo();
@@ -2567,7 +3075,7 @@ function acordado(){
     t.addEventListener('release',function(){trinco=null;});}).catch(function(){});}catch(e){}}
 document.addEventListener('visibilitychange',function(){if(!document.hidden){acordado();atualizar();vigiarJogo();}});
 document.addEventListener('contextmenu',function(e){e.preventDefault();});
-document.addEventListener('selectstart',function(e){e.preventDefault();});
+document.addEventListener('selectstart',function(e){if(e.target.tagName!=='INPUT')e.preventDefault();});
 addEventListener('resize',function(){ajustarRelogio();if(S.vista==='github')desenharVista();});
 
 relogio();ajustarRelogio();desenharMes();atualizar();acordado();
@@ -2664,9 +3172,10 @@ if __name__ == "__main__":
     threading.Thread(target=loop_github, daemon=True).start()
     threading.Thread(target=loop_futebol, daemon=True).start()
     threading.Thread(target=loop_alarmes, daemon=True).start()
+    threading.Thread(target=loop_atualizacoes, daemon=True).start()
     threading.Thread(target=vigiar_ficheiro, daemon=True).start()
     host = "0.0.0.0" if cfg["aberto_na_rede"] else "127.0.0.1"
-    print(f"Painel em http://localhost:{cfg['porta_painel']}  (Ctrl+C para parar)")
+    print(f"Painel {VERSAO_NOME} em http://localhost:{cfg['porta_painel']}  (Ctrl+C para parar)")
     import logging
     logging.getLogger("werkzeug").setLevel(logging.WARNING)   # sem uma linha no registo por cada pedido
     app.run(host=host, port=int(cfg["porta_painel"]), threaded=True)

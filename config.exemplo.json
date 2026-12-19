@@ -49,5 +49,11 @@
   "futebol_seg": 8,
   "alarmes": [],
   "soneca_min": 5,
-  "alarme_max_min": 10
+  "alarme_max_min": 10,
+  "github_repo": null,
+  "botoes": [
+    "pc",
+    "github",
+    "alarme"
+  ]
 }
