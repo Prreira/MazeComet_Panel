@@ -23,15 +23,15 @@ Everything runs **on the phone itself** (Python in Termux). **Nothing is install
 |---|---|---|
 | ![Computer](images/computer.png) | ![GitHub](images/github.png) | ![Settings](images/settings.png) |
 
-| 7-day forecast | Hourly view |
-|---|---|
-| ![7-day forecast](images/forecast.png) | ![Hourly view](images/hourly.png) |
+| 7-day forecast | Hourly view | Voice assistant |
+|---|---|---|
+| ![7-day forecast](images/forecast.png) | ![Hourly view](images/hourly.png) | ![Voice assistant](images/assistant.png) |
 
 | Alarms | Alarm ringing |
 |---|---|
 | ![Alarms](images/alarms.png) | ![Alarm ringing](images/alarm-ringing.png) |
 
-*(Screenshots use test data.)* · Current version: **1.2**. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each
+*(Screenshots use test data.)* · Current version: **1.3**. See [`CHANGELOG.md`](CHANGELOG.md) for what changed in each
 version.
 
 ---
@@ -59,6 +59,15 @@ version.
   Settings is also where you refresh the data and install new versions from GitHub.
 - **Alarms**: create, edit and switch them on or off in the dashboard. You can choose the weekdays, snooze (**Adiar**)
   and stop (**Parar**) them. The sound starts quietly and gets louder.
+- **Voice assistant** (European Portuguese): turn it on in Settings, then just say **"Painel"** and ask for the time,
+  the weather, your agenda, an alarm, a timer or a reminder, the match score, or to turn on the PC. It answers out loud;
+  on screen there's only a small icon while it listens, thinks and speaks. It also knows the weather anywhere, and other
+  questions go to Gemini (with Google Search when the free account allows it). If you say "Painel" and wait, it says "Sim?".
+  In **Settings → Assistente** you can give it another name (a Portuguese word the offline recogniser knows; the
+  dashboard checks it), listen to the voice and change its speed and pitch. Other voices are chosen in Android's
+  text-to-speech settings.
+  Tip: open the dashboard from a home-screen shortcut (Chrome menu → *Add to Home screen*); that way Chrome lets it
+  listen and speak without a tap after a restart.
 - **Smart screen** (with the included *Painel Ecrã* app):
   - at night (23:30–07:30) and during the day (08:00–17:00), the screen **turns off** while the PC is off and turns back
     on when you switch the PC on;
@@ -114,6 +123,10 @@ cd painel-maze-comet
 You don't need Termux to update later. Once a day the dashboard checks GitHub for a new version and shows a blue dot on
 the gear icon. In **Definições → Painel** (Settings → Dashboard), tap **Atualizar** (Update): the dashboard installs the
 new version and restarts by itself. `git pull` works too.
+
+For the author: a new version only reaches the phones when you publish it as a **Release** on GitHub (*Releases → Draft a
+new release*, with a tag such as `v1.3`). A half-finished commit on the main branch is never installed. (Phones installed
+with `git clone` update with `git pull`, which follows the main branch.)
 
 **Option B: copy just `painel.py` from your PC** (see section 9).
 
@@ -239,6 +252,54 @@ python painel.py --alarme teste
 - If nobody stops it, the alarm goes quiet after 10 min.
 - The snooze (**Adiar**) time is `soneca_min` in `config.json` (5 min).
 
+### Voice assistant (European Portuguese)
+It takes two steps, both done once in Termux:
+
+1. **The word "Painel"**, recognised offline on the phone (Vosk, ~35 MB download). This also turns the assistant on:
+   ```sh
+   python painel.py --voz instalar      # (or: --voz apagar)
+   ```
+2. **Understanding the request**, with Google's Gemini, using your own Google account (free): open
+   [aistudio.google.com/apikey](https://aistudio.google.com/apikey), sign in, accept the terms and press **Create API
+   key**. Then run the command below and paste the key (it isn't shown on screen and only stays in `config.json`):
+   ```sh
+   python painel.py --voz gemini        # (or: --voz gemini apagar)
+   ```
+   The dashboard tries the suitable Gemini models and keeps the fastest (it checks again once a month, or now with
+   `python painel.py --voz gemini rapido`), and picks another one if Google retires it or one reaches its free limit. Without a key,
+   requests are understood offline by Vosk, which is much less accurate. Another option, without a key: put
+   `"voz_google": true` in `config.json` and, after "Painel", the request is understood by Chrome's own Google speech
+   recognition (the audio goes to Google); if it doesn't work on your phone, the dashboard goes back to Vosk by itself.
+
+You can switch the assistant on or off in **Settings → Assistente**: when it's on, the microphone is always listening
+for the word **"Painel"**; when it's off, the microphone is off. The first time, Chrome asks for permission to use the
+microphone.
+
+Say **"Painel"** and then your request, in one go ("Painel, que horas são?") or after the beep. Examples:
+
+| You say | It does |
+|---|---|
+| "Que horas são?" / "Que dia é hoje?" | tells you |
+| "Vai chover amanhã?" / "Como vai estar o tempo esta semana?" | reads the forecast |
+| "O que tenho amanhã?" / "Qual é o próximo evento?" | reads your agenda and opens that day |
+| "Acorda-me amanhã às sete e meia" / "Despertador às 6:45 nos dias úteis" | creates the alarm |
+| "Temporizador de 10 minutos" / "Lembra-me de ligar à mãe às 18h" | creates a timer or a reminder |
+| "Que despertadores tenho?" / "Desliga o despertador das 8" / "Cancela o temporizador" | lists, turns off, deletes |
+| "Para" / "Mais cinco minutos" (while an alarm rings) | stops or snoozes it |
+| "Liga o computador" / "Como está o jogo do Porto?" / "Quantas contribuições tenho?" | does it |
+| "Mostra o GitHub" / "Abre as definições" / "Fecha" | opens and closes views |
+
+To try requests without speaking: `python painel.py --voz teste "acorda-me às sete"`.
+
+- **Privacy**: the phone only listens for "Painel". What you say right after it (a few seconds of audio) is sent to
+  Google (Gemini) to be transcribed. Nothing else leaves the phone.
+- Chrome only lets a page use the microphone and speak **after someone has touched the screen** since it was loaded.
+  After a restart, touch the screen once. (If you install the
+  [Termux:API](https://f-droid.org/packages/com.termux.api/) app and run `pkg install termux-api`, answers are spoken
+  through Termux in that case.)
+- It only listens while the screen is on.
+- The assistant speaks European Portuguese only (also when the interface is in English).
+
 ### Screen schedules and brightness
 ```sh
 python painel.py --noite 23:30 07:30    # at night, turn the screen off while the PC is off (or: --noite desligar)
@@ -284,8 +345,8 @@ scp -P 8022 "$env:USERPROFILE\Downloads\painel.py" USER@PHONE_IP:~/painel-maze-c
 The dashboard notices the file changed and restarts by itself; the page reloads by itself too.
 
 If you installed it this way, with just `painel.py`, you can enter the repository (`user/name`) in **Definições → Painel →
-Repositório** (Settings → Dashboard → Repository). From then on, the dashboard tells you when there's a new version on
-GitHub and installs it with one tap. The previous version is kept as `painel.py.anterior`.
+Repositório** (Settings → Dashboard → Repository). From then on, the dashboard tells you when there's a new published
+version (Release) on GitHub and installs it with one tap. The previous version is kept as `painel.py.anterior`.
 
 ---
 
@@ -297,14 +358,17 @@ GitHub and installs it with one tap. The previous version is kept as `painel.py.
 | `calendario_cache.json` | a copy of the events (so the agenda shows right away at startup, even offline) |
 | `github_foto.img` | your GitHub profile photo |
 | `alarme_1/2/3.wav` | the alarm sound (created the first time) |
-| `painel.log` | the log |
+| `voz/` | the offline recogniser and Portuguese model, if you installed them (`--voz instalar`) |
+| `painel.log` | the log (also when you start the dashboard by hand in Termux) |
 
 They're all in [`.gitignore`](.gitignore). **Never share `config.json`.**
 
 ## Security and privacy
 
 - The dashboard only accepts connections from **the phone itself** (`"aberto_na_rede": false`). Nobody else on your
-  network can open it.
+  network can open it. Even with `"aberto_na_rede": true`, other devices can only look: every request that changes
+  something (alarms, settings, turning the PC on, the assistant) only works from the phone and from the dashboard's own
+  page, never from another web page you open on the phone.
 - Calendar addresses and tokens stay only on the phone, in `config.json`. Commands show them partly masked.
 - Termux's SSH is protected by the password you chose with `passwd`.
 
@@ -320,6 +384,8 @@ They're all in [`.gitignore`](.gitignore). **Never share `config.json`.**
 | The Ligar button doesn't turn the PC on | go through section 8 again (BIOS, Windows and fast startup) |
 | The alarm makes no sound | `pkg install play-audio`, then `python painel.py --alarme teste`, and turn up the media volume |
 | The agenda says "Liga o Google Calendar" | `python painel.py --calendario` |
+| The assistant doesn't hear you | check Settings → Assistente; allow the microphone in Chrome (lock icon next to the address) and touch the screen once |
+| The assistant doesn't answer out loud | install the Portuguese (Portugal) voice in Android: Settings → Language → Text-to-speech |
 
 ## Limitations
 
@@ -334,6 +400,9 @@ They're all in [`.gitignore`](.gitignore). **Never share `config.json`.**
   League Cup) isn't covered.
 - **Alarms**: they only ring while the dashboard is running in Termux. Don't rely on them alone on days you really
   can't miss.
+- **Voice assistant**: it understands a fixed set of commands (not a free conversation). The offline wake word uses a
+  small model trained mostly on Brazilian Portuguese, so it may sometimes miss "Painel" or react to similar words (if the
+  request then doesn't make sense, it's ignored).
 
 ## Building the Painel Ecrã app (optional)
 
@@ -360,3 +429,6 @@ you keep the copyright notice and the license.
 - **Icons**: drawings from Google's [Material Icons](https://github.com/google/material-design-icons) (Apache License 2.0).
 - **Weather data**: [Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0).
 - **Football**: ESPN's public data. **Agenda**: Google Calendar (iCal). **Contributions**: GitHub.
+- **Wake word** (downloaded by `--voz instalar`, not included): [vosk-browser](https://github.com/ccoreilly/vosk-browser)
+  (Apache License 2.0) and the [Vosk](https://alphacephei.com/vosk/) small Portuguese model (Apache License 2.0).
+- **Speech recognition of requests**: Google's [Gemini API](https://ai.google.dev/) with your own free key.

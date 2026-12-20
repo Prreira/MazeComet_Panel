@@ -17,13 +17,14 @@ Uso:
     python painel.py --github utilizador   # mostra o grafico de contribuicoes do GitHub
     python painel.py --ligar AA:BB:CC:DD:EE:FF   # guarda a placa de rede do PC e liga-o
     python painel.py --alarme teste  # toca o som do despertador (para acertar o volume)
+    python painel.py --voz instalar  # instala o reconhecedor para chamar o assistente por "Painel"
+    python painel.py --voz teste "que horas sao"   # experimenta um pedido ao assistente (sem voz)
 
 Precisa de: pip install flask icalendar recurring-ical-events
 Para o som dos despertadores: pkg install play-audio
 """
 import base64
 import datetime as dt
-import gzip
 import hashlib
 import json
 import os
@@ -38,11 +39,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, request, send_file
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-VERSAO_NOME = "1.2"                                   # ver CHANGELOG.md
+VERSAO_NOME = "1.3"                                   # ver CHANGELOG.md
 VERSAO = os.stat(os.path.abspath(__file__)).st_mtime  # muda quando o ficheiro e atualizado
 CFG_FILE = os.path.join(BASE, "config.json")
 CACHE_CAL = os.path.join(BASE, "calendario_cache.json")
@@ -82,10 +84,17 @@ DEFAULTS = {
     "botoes": ["pc", "github", "alarme"],   # botoes por baixo da data, por esta ordem (os que faltam nao aparecem)
     "lingua": "pt",                    # lingua do painel: "pt" ou "en"
     "protecao_ecra": True,             # mexe tudo 1 ou 2 pixeis de vez em quando, para nao marcar o ecra
+    "voz_falar": True,                 # o assistente responde em voz alta
+    "voz_nome": "Painel",              # a palavra para o chamar (tem de ser uma palavra que o reconhecedor conheca)
+    "voz_velocidade": 100,             # velocidade da voz, em % (100 = normal)
+    "voz_tom": 100,                    # tom da voz, em % (menos = mais grave)
+    "voz_chamar": False,               # assistente ligado: o microfone fica a escuta de "Painel" (precisa de --voz instalar)
 }
 
 
-CHAVES_ANTIGAS = ("pc_user", "ssh_port", "ssh_key", "intervalo_s", "musica")   # do tempo do SSH
+CHAVES_ANTIGAS = ("pc_user", "ssh_port", "ssh_key", "intervalo_s", "musica",   # do tempo do SSH
+                  "voz_palavra", "voz_sensibilidade",                                 # do detetor em ingles (ja nao existe)
+                  "voz_groq_chave")                                                   # o Groq ja nao se usa: nao fica la a chave
 # valores por omissao antigos que passaram a gastar menos (so se mudam se ainda forem os antigos)
 POUPAR = {"calendario_min": (3, 10), "tempo_min": (15, 30)}
 
@@ -106,6 +115,11 @@ def limpar_cfg_antiga():
                 atual[k] = novo
         atual["cfg_versao"] = 2
         mudou = True
+    if atual.get("cfg_versao", 1) < 4:                 # o assistente ja nao tem botao (liga-se nas Definicoes)
+        if isinstance(atual.get("botoes"), list) and "voz" in atual["botoes"]:
+            atual["botoes"].remove("voz")
+        atual["cfg_versao"] = 4
+        mudou = True
     if mudou:
         tmp = CFG_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
@@ -113,8 +127,43 @@ def limpar_cfg_antiga():
         os.replace(tmp, CFG_FILE)
 
 
+_registo_ficheiro = [None]
+
+
+_log_lock = threading.Lock()
+
+
+def _rodar_registo():
+    """Arrancado pelo arranque automatico, o painel.log (a saida do painel) nao parava de crescer: a 1 MB passa a .1."""
+    caminho = os.path.join(BASE, "painel.log")
+    try:
+        st = os.fstat(1)
+        if st.st_size > 1_000_000 and st.st_ino == os.stat(caminho).st_ino:
+            os.replace(caminho, caminho + ".1")
+            fd = os.open(caminho, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            os.dup2(fd, 1)
+            os.dup2(fd, 2)
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def log(msg):
-    print(time.strftime("[%H:%M:%S] ") + msg, flush=True)
+    linha = time.strftime("[%H:%M:%S] ") + msg
+    if not sys.stdout.isatty():
+        with _log_lock:
+            _rodar_registo()
+    print(linha, flush=True)
+    if sys.stdout.isatty():                            # arrancado a mao no Termux: guarda tambem em painel.log
+        try:                                           # (pelo arranque automatico, o painel.log ja recebe o print)
+            caminho = os.path.join(BASE, "painel.log")
+            if _registo_ficheiro[0] is None and os.path.isfile(caminho) and os.path.getsize(caminho) > 1_000_000:
+                os.replace(caminho, caminho + ".1")
+            _registo_ficheiro[0] = True
+            with open(caminho, "a", encoding="utf-8") as f:
+                f.write(time.strftime("%d/%m ") + linha + "\n")
+        except OSError:
+            pass
 
 
 def num(cfg, k):
@@ -404,9 +453,15 @@ def vigiar_ficheiro():
             atual = st2.st_mtime
             with open(caminho, encoding="utf-8") as f:
                 compile(f.read(), caminho, "exec")
-        except (SyntaxError, ValueError) as e:        # ValueError: ficheiro com bytes estranhos (copia estragada)
+            # a sintaxe certa nao chega: um nome em falta ou um import que falha so rebenta ao arrancar. Experimenta-o antes.
+            r = subprocess.run([sys.executable, "-c", "import importlib.util as u,sys;s=u.spec_from_file_location('novo',sys.argv[1]);"
+                                "m=u.module_from_spec(s);s.loader.exec_module(m)", caminho],
+                               capture_output=True, text=True, errors="replace", timeout=60, stdin=subprocess.DEVNULL, cwd=BASE)
+            if r.returncode:
+                raise ImportError((r.stderr.strip().splitlines() or ["falhou ao arrancar"])[-1][:200])
+        except (SyntaxError, ValueError, ImportError, subprocess.TimeoutExpired) as e:   # ValueError: bytes estranhos (copia estragada)
             visto = atual
-            linha = f" (linha {e.lineno})" if getattr(e, "lineno", None) else ""
+            linha = f" (linha {e.lineno})" if getattr(e, "lineno", None) else (f": {e}" if isinstance(e, ImportError) else "")
             print(f">> painel.py novo tem um erro{linha}; mantenho a versao antiga.", flush=True)
             continue
         except OSError:
@@ -494,8 +549,11 @@ def descarregar(url):
         compr = r.headers.get("Content-Encoding", "")
     if len(dados) > 40 * 1024 * 1024:
         raise RuntimeError("calendário demasiado grande")
-    if "gzip" in compr:
-        dados = gzip.decompress(dados)
+    if "gzip" in compr:                                # o limite tambem conta depois de descomprimir
+        z = zlib.decompressobj(31)
+        dados = z.decompress(dados, 40 * 1024 * 1024)
+        if z.unconsumed_tail:
+            raise RuntimeError("calendário demasiado grande")
     return dados
 
 
@@ -1018,8 +1076,6 @@ def configurar_github(args):
 # (pedidos pequenos, sempre pela mesma ligacao). Fora dos dias de jogo nao gasta nada.
 ESPN_SITE = os.environ.get("PAINEL_ESPN_SITE", "https://site.api.espn.com")
 ESPN_CORE = os.environ.get("PAINEL_ESPN_CORE", "https://sports.core.api.espn.com")
-LIGAS_CLUBE = ["por.1", "por.taca.portugal", "uefa.champions", "uefa.europa", "uefa.europa.conf", "club.friendly"]
-LIGAS_SELECAO = ["uefa.nations", "uefa.euroq", "fifa.worldq.uefa", "fifa.friendly", "uefa.euro", "fifa.world"]
 NOMES_LIGAS = {"por.1": "Liga Portugal", "por.taca.portugal": "Taça de Portugal", "uefa.champions": "Liga dos Campeões",
                "uefa.europa": "Liga Europa", "uefa.europa.conf": "Liga Conferência", "club.friendly": "Particular",
                "uefa.nations": "Liga das Nações", "uefa.euroq": "Qualificação Euro", "fifa.worldq.uefa": "Qualificação Mundial",
@@ -1077,42 +1133,12 @@ def futebol_mudou():
         futebol_cond.notify_all()
 
 
-class Ligacao:
-    """Uma ligacao HTTPS que se mantem aberta entre pedidos (poupa o aperto de maos de cada vez)."""
-
-    def __init__(self, base):
-        u = urllib.parse.urlsplit(base)
-        self.https, self.host = u.scheme == "https", u.netloc
-        self.c = None
-
-    def json(self, caminho):
-        import http.client
-        for tentativa in range(2):
-            try:
-                if self.c is None:
-                    cls = http.client.HTTPSConnection if self.https else http.client.HTTPConnection
-                    self.c = cls(self.host, timeout=12)
-                self.c.request("GET", caminho, headers={"User-Agent": "Mozilla/5.0 (Painel)", "Accept": "application/json"})
-                r = self.c.getresponse()
-                corpo = r.read()
-                if r.status >= 400:
-                    raise RuntimeError(f"a ESPN respondeu {r.status}")
-                return json.loads(corpo.decode("utf-8"))
-            except (OSError, http.client.HTTPException, ValueError):
-                self.fechar()
-                if tentativa:
-                    raise
-        return None
-
-    def fechar(self):
-        try:
-            if self.c:
-                self.c.close()
-        finally:
-            self.c = None
-
-
-espn_site, espn_core = Ligacao(ESPN_SITE), Ligacao(ESPN_CORE)
+def espn(base, caminho):
+    """Um pedido a ESPN (a ligacao fica aberta entre pedidos, como as do Google: poupa o aperto de maos de cada vez)."""
+    estado_h, d = api_pedido(base, "GET", caminho, cab={"User-Agent": "Mozilla/5.0 (Painel)", "Accept": "application/json"}, tempo=12)
+    if estado_h >= 400:
+        raise RuntimeError(f"a ESPN respondeu {estado_h}")
+    return d
 
 
 def nome_equipa(t):
@@ -1138,7 +1164,7 @@ def jogos_do_dia(cfg, dia):
     achados, erros = {}, 0
     for slug in ligas:
         try:
-            d = espn_site.json(f"/apis/site/v2/sports/soccer/{urllib.parse.quote(slug)}/scoreboard?dates={dia:%Y%m%d}")
+            d = espn(ESPN_SITE, f"/apis/site/v2/sports/soccer/{urllib.parse.quote(slug)}/scoreboard?dates={dia:%Y%m%d}")
         except Exception:  # noqa: BLE001  (uma competicao que falha nao estraga as outras)
             erros += 1
             continue
@@ -1174,14 +1200,14 @@ def jogos_do_dia(cfg, dia):
 def atualizar_jogo(j):
     """Estado, relogio e golos de um jogo (3 pedidos pequenos). Devolve True se algo mudou."""
     base = f"/v2/sports/soccer/leagues/{j['liga']}/events/{j['id']}/competitions/{j['id']}"
-    st = espn_core.json(base + "/status") or {}
+    st = espn(ESPN_CORE, base + "/status") or {}
     tipo = st.get("type") or {}
     antes = (j["estado"], j["fase"], j["relogio"], j["casa"]["golos"], j["fora"]["golos"])
     j["estado"], j["fase"], j["relogio"] = tipo.get("state") or j["estado"], tipo.get("name") or j["fase"], \
         st.get("displayClock") or j["relogio"]
     if j["estado"] != "pre":
         for lado in ("casa", "fora"):
-            g = espn_core.json(f"{base}/competitors/{j[lado]['id']}/score") or {}
+            g = espn(ESPN_CORE, f"{base}/competitors/{j[lado]['id']}/score") or {}
             novo = int(float(g.get("value") or 0))
             if novo > j[lado]["golos"]:
                 j["golo_t"] = time.time()
@@ -1258,8 +1284,8 @@ def loop_futebol():
             if ultima_procura < dt.datetime.combine(hoje, dt.time(12)).timestamp():
                 alvos.append(dt.datetime.combine(hoje, dt.time(12)).timestamp())
             espera = min(max(5.0, min(a for a in alvos if a > agora - 5) - agora), 3600.0)
-            espn_core.fechar()                      # fora dos jogos nao fica nenhuma ligacao aberta
-            espn_site.fechar()
+            fechar_api(ESPN_CORE)                   # fora dos jogos nao fica nenhuma ligacao aberta
+            fechar_api(ESPN_SITE)
         if futebol["erro"]:
             espera = max(espera, 30.0)
         futebol_acordar.wait(espera)                   # as definicoes acordam-no quando as equipas mudam
@@ -1476,7 +1502,7 @@ def loop_ecra():
 # pelo Termux (pkg install play-audio): comeca baixo e vai subindo. Para ao tocar em Parar, ou sozinho ao fim
 # de alguns minutos. Adiar volta a tocar daqui a 'soneca_min' minutos.
 SONS_ALARME = [os.path.join(BASE, f"alarme_{i}.wav") for i in (1, 2, 3)]   # o mesmo toque, cada vez mais alto
-alarme = {"a_tocar": None, "soneca": None, "depois": 0.0, "proc": None}
+alarme = {"a_tocar": None, "soneca": None, "depois": 0.0, "proc": None, "fila": []}
 alarme_lock = threading.Lock()
 sons_lock = threading.Lock()
 alarme_acordar = threading.Event()
@@ -1500,17 +1526,28 @@ def alarmes_cfg(cfg):
         try:
             h, m = int(a["h"]), int(a["m"])
             dias = sorted({int(d) for d in a.get("dias") or [] if 0 <= int(d) <= 6})
+            em = float(a["em"]) if a.get("em") else None   # hora exata (temporizador, "amanha as 7"): toca so uma vez
+            if em is not None and not 0 < em < 4e9:         # um valor absurdo rebentava com todos os despertadores e com a pagina
+                raise ValueError(em)
         except (KeyError, TypeError, ValueError):
             continue
         if 0 <= h < 24 and 0 <= m < 60:
-            out.append({"id": str(a.get("id") or f"{h:02d}{m:02d}"), "h": h, "m": m, "dias": dias,
-                        "ativo": bool(a.get("ativo", True))})
-    out.sort(key=lambda a: (a["h"], a["m"]))
+            x = {"id": str(a.get("id") or f"{h:02d}{m:02d}"), "h": h, "m": m, "dias": [] if em else dias,
+                 "ativo": bool(a.get("ativo", True))}
+            if em:
+                x["em"] = em
+            if a.get("nome"):
+                x["nome"] = str(a["nome"])[:60]       # lembrete ou temporizador (aparece quando toca)
+            out.append(x)
+    out.sort(key=lambda a: (a.get("em") or 0, a["h"], a["m"]))
     return out
 
 
 def proximo_toque(a, depois):
     """Proxima vez, a seguir a 'depois' (datetime local), em que o despertador toca."""
+    if a.get("em"):
+        d = dt.datetime.fromtimestamp(a["em"]).replace(microsecond=0)
+        return d if d > depois else None
     for n in range(8):
         d = (depois + dt.timedelta(days=n)).replace(hour=a["h"], minute=a["m"], second=0, microsecond=0)
         if d > depois and (not a["dias"] or d.weekday() in a["dias"]):
@@ -1591,11 +1628,13 @@ def calar():
             pass
 
 
-def tocar_alarme(aid, hora):
+def tocar_alarme(aid, hora, nome=None):
     with alarme_lock:
-        if alarme["a_tocar"]:
+        if alarme["a_tocar"]:                           # ja esta outro a tocar: este toca a seguir
+            if alarme["a_tocar"]["id"] != aid and all(x[0] != aid for x in alarme["fila"]):
+                alarme["fila"].append((aid, hora, nome))
             return
-        alarme["a_tocar"] = {"id": aid, "hora": hora, "desde": time.time()}
+        alarme["a_tocar"] = {"id": aid, "hora": hora, "desde": time.time(), "nome": nome}
         alarme["soneca"] = None
         desde = alarme["a_tocar"]["desde"]
     log(f"Despertador das {hora}: a tocar.")
@@ -1611,7 +1650,7 @@ def parar_alarme(adiar=False, motivo=""):
             return
         alarme["a_tocar"] = None
         if adiar:
-            alarme["soneca"] = {"id": a["id"], "hora": a["hora"],
+            alarme["soneca"] = {"id": a["id"], "hora": a["hora"], "nome": a.get("nome"),
                                 "t": time.time() + num(cfg, "soneca_min") * 60}
         alarme["depois"] = time.time() + 5 * 60         # o ecra fica aceso mais 5 min
     calar()
@@ -1638,9 +1677,13 @@ def loop_alarmes():
                 parar_alarme(motivo="ninguém o parou")
             elif a_tocar:
                 espera = min(espera, a_tocar["desde"] + maximo - time.time())   # cala-se a hora certa
+            if alarme["fila"] and not alarme["a_tocar"]:
+                espera = min(espera, 2.0)
+            if not alarme["a_tocar"] and alarme["fila"] and time.time() - alarme["depois"] > -5 * 60 + 2:
+                tocar_alarme(*alarme["fila"].pop(0))         # o que ficou a espera (2 s depois de parar o anterior)
             son = alarme["soneca"]
             if son and time.time() >= son["t"]:
-                tocar_alarme(son["id"], son["hora"])
+                tocar_alarme(son["id"], son["hora"], son.get("nome"))
             elif son:
                 espera = min(espera, son["t"] - time.time())
             lista, desativar = alarmes_cfg(cfg), []
@@ -1650,13 +1693,16 @@ def loop_alarmes():
                 t = proximo_toque(a, visto)                 # so o que calhou desde a ultima volta
                 if t and t <= agora:
                     if (agora - t).total_seconds() < 180:   # mais atrasado do que isso ja nao toca
-                        tocar_alarme(a["id"], f"{a['h']:02d}:{a['m']:02d}")
+                        tocar_alarme(a["id"], f"{a['h']:02d}:{a['m']:02d}", a.get("nome"))
                     if not a["dias"]:
                         desativar.append(a["id"])            # os de uma so vez desligam-se depois de tocar
                     t = proximo_toque(a, agora)
+                elif a.get("em") and not t:
+                    desativar.append(a["id"])                # hora exata que ja passou (painel desligado)
                 if t:
                     espera = min(espera, (t - agora).total_seconds())
-            if desativar:
+            if desativar:                                    # temporizadores e lembretes saem da lista
+                lista = [a for a in lista if not (a["id"] in desativar and a.get("em"))]
                 for a in lista:
                     if a["id"] in desativar:
                         a["ativo"] = False
@@ -1679,8 +1725,8 @@ def alarmes_para_pagina(cfg=None):
     if s and (prox is None or s["t"] * 1000 < prox):
         prox = int(s["t"] * 1000)
     return {"lista": lista, "prox": prox, "som": bool(tocador()), "soneca_min": int(num(cfg, "soneca_min")),
-            "a_tocar": {"hora": t["hora"], "desde": int(t["desde"] * 1000)} if t else None,
-            "soneca": {"hora": s["hora"], "t": int(s["t"] * 1000)} if s else None}
+            "a_tocar": {"hora": t["hora"], "desde": int(t["desde"] * 1000), "nome": t.get("nome")} if t else None,
+            "soneca": {"hora": s["hora"], "t": int(s["t"] * 1000), "nome": s.get("nome")} if s else None}
 
 
 def guardar_alarme(dados):
@@ -1696,10 +1742,23 @@ def guardar_alarme(dados):
     aid = str(dados.get("id") or "")
     novo = {"id": aid or hashlib.sha1(f"{time.time()}".encode()).hexdigest()[:8], "h": h, "m": m, "dias": dias,
             "ativo": bool(dados.get("ativo", True))}
+    antigo = next((a for a in lista if a["id"] == novo["id"]), None) or {}
+    em, nome = dados.get("em"), dados.get("nome")
+    if antigo.get("h") == h and antigo.get("m") == m:  # ligar/desligar na lista nao estraga um temporizador
+        em, nome = em or antigo.get("em"), nome or antigo.get("nome")
+    if em:
+        try:
+            novo.update(em=float(em), dias=[])
+        except (TypeError, ValueError):
+            return "Hora inválida."
+        if not 0 < novo["em"] < 4e9:
+            return "Hora inválida."
+    if nome:
+        novo["nome"] = str(nome)[:60]
     lista = [a for a in lista if a["id"] != novo["id"]] + [novo]
     if len(lista) > 20:
         return "Já tens 20 despertadores."
-    gravar_cfg("alarmes", sorted(lista, key=lambda a: (a["h"], a["m"])))
+    gravar_cfg("alarmes", sorted(lista, key=lambda a: (a.get("em") or 0, a["h"], a["m"])))
     threading.Thread(target=gerar_sons, daemon=True).start()   # deixa o som pronto antes de ser preciso
     alarme_acordar.set()
     return None
@@ -1722,12 +1781,1115 @@ def configurar_alarme(args):
     return 0
 
 
+# ----------------------------------------------------------------- assistente de voz (portugues de Portugal)
+# Chama-se "Painel" (muda-se nas Definicoes). A pagina ouve (reconhecimento de voz do Chrome; ou, sem internet, o Vosk do proprio telemovel),
+# envia o texto para aqui, e o painel percebe o pedido, faz o que for preciso e devolve a resposta para ela dizer.
+# Tudo aqui e feito no telemovel, sem contas nem custos: e um conjunto de comandos, nao uma conversa livre.
+VOZ_NOME = "Painel"                                         # o nome por omissao
+
+
+def nome_assistente(cfg=None):
+    """O nome por que o assistente atende, como foi escrito (ex.: "Cometa")."""
+    n = " ".join(str((cfg if cfg is not None else load_cfg()).get("voz_nome") or "").split())
+    return n or VOZ_NOME
+
+
+# palavras demasiado comuns para chamar o assistente: disparava a meio de qualquer conversa
+NOMES_COMUNS = {"sim", "nao", "ola", "ei", "oi", "ok", "que", "isso", "isto", "aqui", "ali", "bom", "boa", "dia", "tudo",
+                "nada", "casa", "agora", "entao", "pois", "sabes", "olha", "vamos", "tambem", "mais", "muito", "coisa",
+                "obrigado", "obrigada", "esta", "este", "aquilo", "hoje", "amanha", "sempre"}
+VOZ_DIR = os.path.join(BASE, "voz")
+VOZ_JS = os.path.join(VOZ_DIR, "vosk.js")                   # o reconhecedor (WebAssembly) que corre na pagina
+VOZ_MODELO = os.path.join(VOZ_DIR, "modelo-pt.tar.gz")      # o modelo de portugues (~32 MB)
+VOSK_JS_URL = os.environ.get("PAINEL_VOSK_JS_URL", "https://registry.npmjs.org/vosk-browser/-/vosk-browser-0.0.8.tgz")
+VOSK_JS_SHA256 = "fd16fc7e64c935d7a79cf07c8f67d84232b6485376a59144af8a234979a9a4b4"   # vosk-browser 0.0.8 (Apache-2.0)
+VOSK_MODELO_URL = os.environ.get("PAINEL_VOSK_MODELO_URL",
+                                 "https://alphacephei.com/vosk/models/vosk-model-small-pt-0.3.zip")   # Apache-2.0
+
+DIAS_SEMANA = ["segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo"]
+MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
+         "novembro", "dezembro"]
+NUM_PAL = {"zero": 0, "um": 1, "uma": 1, "dois": 2, "duas": 2, "tres": 3, "quatro": 4, "cinco": 5, "seis": 6,
+           "sete": 7, "oito": 8, "nove": 9, "dez": 10, "onze": 11, "doze": 12, "treze": 13, "catorze": 14,
+           "quatorze": 14, "quinze": 15, "dezasseis": 16, "dezesseis": 16, "dezassete": 17, "dezessete": 17,
+           "dezoito": 18, "dezanove": 19, "dezenove": 19, "vinte": 20, "trinta": 30, "quarenta": 40, "cinquenta": 50}
+EXTENSO = ["zero", "um", "dois", "três", "quatro", "cinco", "seis", "sete", "oito", "nove", "dez", "onze", "doze",
+           "treze", "catorze", "quinze", "dezasseis", "dezassete", "dezoito", "dezanove"]
+DEZENAS = {2: "vinte", 3: "trinta", 4: "quarenta", 5: "cinquenta"}
+DIAS_NORM = {"segunda": 0, "terca": 1, "quarta": 2, "quinta": 3, "sexta": 4, "sabado": 5, "domingo": 6}
+PIADAS = ["Porque é que o computador foi ao médico? Porque tinha um vírus.",
+          "O que diz um bit a outro? Vemo-nos no autocarro.",
+          "Sabes porque é que o livro de matemática anda triste? Porque tem muitos problemas."]
+
+
+def sem_acentos(t):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", t) if unicodedata.category(c) != "Mn")
+
+
+def num_extenso(n, fem=False):
+    if fem and n in (1, 2):
+        return "uma" if n == 1 else "duas"
+    if n < 20:
+        return EXTENSO[n]
+    d, u = divmod(n, 10)
+    return DEZENAS.get(d, str(n)) + (" e " + num_extenso(u, fem) if u else "")
+
+
+def hora_falada(h, m):
+    """'7:30' -> 'sete e meia'; '12:00' -> 'meio-dia'; '0:15' -> 'meia-noite e um quarto'."""
+    hh = "meia-noite" if h == 0 else ("meio-dia" if h == 12 else num_extenso(h, fem=True))
+    if m == 0:
+        return hh if h in (0, 12) else hh + (" hora" if h == 1 else " horas")
+    if m == 30:
+        return hh + " e meia"
+    if m == 15:
+        return hh + " e um quarto"
+    return hh + " e " + num_extenso(m)
+
+
+def para_falar(t):
+    """O texto do ecra tal como se diz (horas por extenso, graus, percentagens...)."""
+    def prep(m):                                       # "as 12:00" diz-se "ao meio-dia"; "das 01:00", "da uma"
+        p, h = m.group(1), int(m.group(2))
+        if h in (0, 1, 12):
+            p = {"às": "à", "Às": "À", "das": "da", "Das": "Da"}[p] if h != 12 else {"às": "ao", "Às": "Ao", "das": "do", "Das": "Do"}[p]
+        return f"{p} {h}:{m.group(3)}"
+    t = re.sub(r"\b(às|Às|das|Das) (\d{1,2}):(\d{2})\b", prep, t)
+    t = re.sub(r"\b(\d{1,2}):(\d{2})\b", lambda m: hora_falada(int(m.group(1)), int(m.group(2))), t)
+    t = re.sub(r"(-?\d+)°", lambda m: m.group(1) + (" grau" if m.group(1) in ("1", "-1") else " graus"), t)
+    t = re.sub(r"(\d+) ?%", r"\1 por cento", t).replace("km/h", "quilómetros por hora")
+    t = re.sub(r"(\d+) ?– ?(\d+)", r"\1 a \2", t)
+    return t.replace("·", ",").replace("«", "").replace("»", "")
+
+
+def normalizar_pedido(texto):
+    """Minusculas, sem acentos nem pontuacao, numeros por extenso em algarismos, sem o 'Painel' do inicio."""
+    t = sem_acentos(str(texto or "").lower())
+    t = re.sub(r"(\d)\s*h\s*(\d{2})\b", r"\1:\2", t)                  # 7h30 -> 7:30
+    t = re.sub(r"(\d)\s*h\b", r"\1 horas", t)                          # 7h -> 7 horas
+    t = re.sub(r"[^\w:]+", " ", t).strip()
+    tok, out, i = t.split(), [], 0
+    while i < len(tok):
+        w = tok[i]
+        if w in NUM_PAL:
+            v = NUM_PAL[w]
+            if v >= 20 and i + 2 < len(tok) and tok[i + 1] == "e" and 1 <= NUM_PAL.get(tok[i + 2], 0) <= 9:
+                v, i = v + NUM_PAL[tok[i + 2]], i + 2
+            out.append(str(v))
+        else:
+            out.append(w)
+        i += 1
+    t = " ".join(out)
+    t = re.sub(r"\b(daqui a|dentro de|durante|temporizador de|cronometro de|timer de|por) (\d+):(\d{2})\b",
+               lambda m: f"{m.group(1)} {int(m.group(2)) * 60 + int(m.group(3))} minutos", t)   # 1h30 e uma duracao: 90 minutos
+    t = re.sub(r"\b1 quarto de hora\b", "15 minutos", t)
+    t = re.sub(r"\b3 quartos de hora\b", "45 minutos", t)
+    n = re.escape(sem_acentos(nome_assistente().lower()))
+    return re.sub(r"^(?:(?:o|a|ola|ei|oi|hey|ok|bom dia|boa tarde|boa noite)\s+)?(?:painel|" + n + r")\b\s*", "", t).strip()
+
+
+def achar_hora(t):
+    """(h, m) de uma hora dita: 'as 7 e meia', '7:30', 'meio dia', '1 quarto para as 8', '9 da noite'..."""
+    hm = None
+    m = re.search(r"\b(meio dia|meia noite)(?: e (meia|1 quarto|\d{1,2}))?\b", t)
+    if m:
+        extra = {"meia": 30, "1 quarto": 15}.get(m.group(2) or "", int(m.group(2)) if (m.group(2) or "").isdigit() else 0)
+        hm = (12 if m.group(1) == "meio dia" else 0, extra)
+    if not hm:
+        m = re.search(r"\b(1 quarto|\d{1,2})(?: minutos)? para (?:as |a )?(\d{1,2})\b", t)
+        if m:
+            antes = 15 if m.group(1) == "1 quarto" else int(m.group(1))
+            if 0 < antes < 60:
+                hm = ((int(m.group(2)) - 1) % 24, 60 - antes)
+    if not hm:                                         # "8 menos um quarto" = 7:45
+        m = re.search(r"\b(\d{1,2}) menos (1 quarto|\d{1,2})(?: minutos)?\b", t)
+        if m:
+            antes = 15 if m.group(2) == "1 quarto" else int(m.group(2))
+            if 0 < antes < 60:
+                hm = ((int(m.group(1)) - 1) % 24, 60 - antes)
+    if not hm:
+        m = re.search(r"\b(\d{1,2}):(\d{2})\b", t) or re.search(r"\b(\d{1,2}) horas? e (\d{1,2})(?: minutos)?\b", t)
+        if m:
+            hm = (int(m.group(1)), int(m.group(2)))
+    duracao = r"\b(?:daqui a|dentro de|em|durante|de|por|para)\s+"
+    if not hm:
+        m = re.search(r"\b(\d{1,2})(?: horas?)? e (meia|1 quarto|3 quartos|\d{1,2})\b", t)
+        if m and not re.search(duracao + m.group(1) + r"\b", t):
+            hm = (int(m.group(1)), {"meia": 30, "1 quarto": 15, "3 quartos": 45}.get(m.group(2)) or int(m.group(2)))
+    if not hm:                                         # "as 7", "pelas 8" (mas nao "daqui a 10 minutos")
+        m = re.search(r"(?<!daqui )\b(?:as|a|das|da|pelas|para as|ate as|ate a)\s+(\d{1,2})(?!\s*(?:minutos?|segundos?|mins?|horas? e|dias?))"
+                      r"(?:\s+horas?)?\b", t)
+        if not m and not re.search(duracao + r"\d", t):
+            m = re.search(r"\b(\d{1,2})\s+horas\b(?!\s+e)", t)
+        if m:
+            hm = (int(m.group(1)), 0)
+    if not hm:
+        return None
+    h, mi = hm
+    if re.search(r"\b(?:da tarde|da noite)\b", t) and h < 12:
+        h += 12
+    elif re.search(r"\b(?:da manha|da madrugada)\b", t) and h == 12:
+        h = 0
+    if h == 12 and re.search(r"\bda noite\b", t) and "meio dia" not in t:   # "12 da noite", "12 e meia da noite"
+        h = 0
+    return (h, mi) if 0 <= h < 24 and 0 <= mi < 60 else None
+
+
+def achar_duracao(t):
+    """Segundos de 'daqui a 10 minutos', 'temporizador de 1 hora e meia', 'em 30 segundos'... ou None."""
+    m = re.search(r"\b(?:daqui a|dentro de|em|de|por|para|durante)\s+(\d+|meia)\s*(segundos?|minutos?|mins?|horas?)"
+                  r"(?:\s+e\s+(meia|\d+)(?:\s*(minutos?|segundos?))?)?\b", t)
+    if not m:
+        return None
+    n = 0.5 if m.group(1) == "meia" else int(m.group(1))
+    uni = m.group(2)
+    seg = n * (3600 if uni.startswith("hora") else 60 if uni.startswith("min") else 1)
+    if m.group(3):
+        if m.group(3) == "meia":
+            seg += 1800 if uni.startswith("hora") else 30
+        else:
+            extra_uni = m.group(4) or ("minutos" if uni.startswith("hora") else "segundos")
+            seg += int(m.group(3)) * (60 if extra_uni.startswith("min") else 1)
+    return int(seg) if 0 < seg <= 24 * 3600 else None
+
+
+def achar_dia(t, hoje=None):
+    """Data de 'hoje', 'amanha', 'depois de amanha', 'ontem', 'sexta', 'dia 25'... ou None."""
+    hoje = hoje or dt.date.today()
+    if re.search(r"\bdepois de amanha\b", t):
+        return hoje + dt.timedelta(days=2)
+    if re.search(r"\bamanha\b", t):
+        return hoje + dt.timedelta(days=1)
+    if re.search(r"\bontem\b", t):
+        return hoje - dt.timedelta(days=1)
+    if re.search(r"\bhoje\b", t):
+        return hoje
+    m = re.search(r"\b(segunda|terca|quarta|quinta|sexta|sabado|domingo)\b(?!s)", t)
+    if m and not re.search(r"\b(?:as|todas as|todos os)\s+(?:segundas|tercas|quartas|quintas|sextas|sabados|domingos)\b", t):
+        return hoje + dt.timedelta(days=(DIAS_NORM[m.group(1)] - hoje.weekday()) % 7)
+    m = re.search(r"\bdia (\d{1,2})\b", t)
+    if m:
+        d = int(m.group(1))
+        for k in range(2):
+            ano, mes = hoje.year + (hoje.month - 1 + k) // 12, (hoje.month - 1 + k) % 12 + 1
+            try:
+                x = dt.date(ano, mes, d)
+            except ValueError:
+                continue
+            if x >= hoje:
+                return x
+    return None
+
+
+def achar_dias_repetidos(t):
+    """Dias da semana de um despertador que se repete (0 = segunda), ou None se for so uma vez."""
+    if re.search(r"\b(?:todos os dias|diariamente|sempre)\b", t):
+        return list(range(7))
+    if re.search(r"\b(?:dias uteis|durante a semana|de segunda a sexta|semana de trabalho)\b", t):
+        return [0, 1, 2, 3, 4]
+    if re.search(r"\bfins? de semana\b", t):
+        return [5, 6]
+    plurais = {"segundas": 0, "tercas": 1, "quartas": 2, "quintas": 3, "sextas": 4, "sabados": 5, "domingos": 6}
+    achados = sorted({v for k, v in plurais.items() if re.search(r"\b" + k + r"\b", t)})
+    return achados or None
+
+
+def nome_dia(d, hoje=None, simples=False):
+    """'hoje', 'amanhã', 'na sexta-feira', 'a 25 de dezembro' (simples: 'sexta-feira', '25 de dezembro')."""
+    hoje = hoje or dt.date.today()
+    x = (d - hoje).days
+    if x in (0, 1, -1):
+        return {0: "hoje", 1: "amanhã", -1: "ontem"}[x]
+    if 1 < x < 7:
+        nome = DIAS_SEMANA[d.weekday()] + ("" if d.weekday() >= 5 else "-feira")
+        return nome if simples else ("no " if d.weekday() >= 5 else "na ") + nome
+    return f"{'' if simples else 'a '}{d.day} de {MESES[d.month - 1]}"
+
+
+def dur_texto(seg):
+    h, r = divmod(int(seg), 3600)
+    m, s = divmod(r, 60)
+    partes = [f"{h} hora{'s' if h > 1 else ''}" if h else "", f"{m} minuto{'s' if m > 1 else ''}" if m else "",
+              f"{s} segundo{'s' if s > 1 else ''}" if s and not h else ""]
+    return lista_falada(partes)
+
+
+def lista_falada(itens):
+    itens = [i for i in itens if i]
+    return itens[0] if len(itens) == 1 else ", ".join(itens[:-1]) + " e " + itens[-1] if itens else ""
+
+
+def eventos_do_dia(d):
+    """Eventos do calendario nesse dia (os de dia inteiro primeiro)."""
+    ini = dt.datetime.combine(d, dt.time()).timestamp() * 1000
+    fim = ini + 86400000
+    todos, horas = [], []
+    for e in cal_estado["eventos"]:
+        if e["todo"]:
+            if e["ini"] <= d.isoformat() < e["fim"]:
+                todos.append(e)
+        elif e["ini"] < fim and max(e["fim"], e["ini"] + 1) > ini:
+            horas.append(e)
+    return todos + sorted(horas, key=lambda e: e["ini"])
+
+
+def resposta_agenda(t):
+    if not cal_estado["configurado"]:
+        return "Ainda não tenho o teu calendário. Liga-o no Termux com: python painel.py --calendario."
+    agora_ms = time.time() * 1000
+    if re.search(r"\b(?:proximo|proxima|seguinte|a seguir)\b", t):
+        futuros = [e for e in cal_estado["eventos"] if not e["todo"] and e["ini"] > agora_ms]
+        if not futuros:
+            return "Não tens mais nada marcado nos próximos meses."
+        e = min(futuros, key=lambda x: x["ini"])
+        q = dt.datetime.fromtimestamp(e["ini"] / 1000)
+        return f"O próximo é «{e['titulo']}», {nome_dia(q.date())} às {q:%H:%M}."
+    d = achar_dia(t) or dt.date.today()
+    evs = eventos_do_dia(d)
+    quando_d = nome_dia(d)
+    if not evs:
+        return f"Não tens nada marcado para {nome_dia(d, simples=True)}."
+    partes = []
+    for e in evs[:5]:
+        if e["todo"]:
+            partes.append(f"«{e['titulo']}» (todo o dia)")
+        else:
+            q = dt.datetime.fromtimestamp(e["ini"] / 1000)
+            partes.append(f"«{e['titulo']}» às {q:%H:%M}" if q.date() == d else f"«{e['titulo']}» (desde {nome_dia(q.date())})")
+    resto = f" e mais {len(evs) - 5}" if len(evs) > 5 else ""
+    inicio = quando_d[0].upper() + quando_d[1:]
+    n = len(evs)
+    return f"{inicio} tens {n} evento{'s' if n > 1 else ''}: {lista_falada(partes)}{resto}."
+
+
+# palavras de tempo/dia que podem vir depois do nome do sitio ("tempo no Porto amanha a tarde")
+_FIM_LOCAL = (r"\b(?:hoje|amanha|depois de amanha|esta semana|este fim de semana|fim de semana|semana|proximos dias|"
+              r"de manha|a tarde|a noite|logo|agora|segunda|terca|quarta|quinta|sexta|sabado|domingo)\b.*$")
+_outros_sitios = {}                                  # nome pedido -> (hora, local, previsao): 30 min
+
+
+def local_pedido(t):
+    """'vai chover em braga amanha' -> 'braga'. None se nao falar de outro sitio."""
+    m = re.search(r"\b(?:em|no|na|nos|nas)\s+(.+)$", t)
+    if not m:
+        return None
+    nome = re.sub(r"(?:\s+(?:no|na|nos|nas|em|de|para|e|o|a))+$", "", re.sub(_FIM_LOCAL, "", m.group(1)).strip())
+    nome = re.sub(r"^(?:cidade de|zona de|regiao de)\s+", "", nome)
+    if not nome or len(nome.split()) > 4 or re.fullmatch(r"(?:rua|casa|praia|serra|fim|proxima|minha zona|aqui)", nome):
+        return None
+    return nome
+
+
+def tempo_de(nome):
+    """Previsao de outro sitio (procura o sitio no Open-Meteo; guarda 30 min)."""
+    c = _outros_sitios.get(nome)
+    if c and time.time() - c[0] < 1800:
+        return c[1], c[2]
+    local = procurar_local(nome)
+    dados = ler_tempo(local)
+    _outros_sitios[nome] = (time.time(), local, dados)
+    return local, dados
+
+
+def resposta_tempo(t):
+    nome = local_pedido(t)
+    if nome:
+        try:
+            local, td = tempo_de(nome)
+        except ValueError:
+            return f"Não encontrei nenhum sítio chamado {nome}."
+        except Exception as e:  # noqa: BLE001
+            log(f"Assistente: não consegui a previsão de {nome}: {msg_erro(e, '')[:100]}")
+            return f"Não consegui ler a previsão para {nome}. Tenta daqui a pouco."
+        return f"Em {local['nome'].split(',')[0]}: " + texto_tempo(td, t)
+    td = tempo_estado["dados"]
+    if not load_cfg().get("tempo"):
+        return "Ainda não sei onde estás. Escreve a tua localidade nas Definições, em Tempo."
+    if not td:
+        return "Ainda não consegui ler a previsão do tempo. Tenta daqui a pouco."
+    return texto_tempo(td, t)
+
+
+def texto_tempo(td, t):
+    dias = {x["d"]: x for x in td.get("dias") or []}
+    hoje = dt.date.today()
+    if re.search(r"\b(?:semana|proximos dias|fim de semana)\b", t):
+        alvo = [x for x in td.get("dias") or []]
+        if "fim de semana" in t:
+            alvo = [x for x in alvo if dt.date.fromisoformat(x["d"]).weekday() >= 5]
+        if not alvo:
+            return "Não tenho a previsão desses dias."
+        chuva = [nome_dia(dt.date.fromisoformat(x["d"]), simples=True) for x in alvo if (x.get("chuva") or 0) >= 50]
+        tmin, tmax = min(x["min"] for x in alvo), max(x["max"] for x in alvo)
+        txt = f"Temperaturas entre {tmin}° e {tmax}°. "
+        return txt + (f"Deve chover {lista_falada(chuva)}." if chuva else "Não se espera chuva.")
+    d = achar_dia(t) or hoje
+    x = dias.get(d.isoformat())
+    if not x:
+        return "Só tenho a previsão para os próximos 7 dias."
+    desc = (DESC_TEMPO.get(x["cod"]) or "").lower()
+    chuva = x.get("chuva")
+    if re.search(r"\b(?:chover|chuva|chove|guarda chuva)\b", t):
+        if chuva is None:
+            return f"{nome_dia(d).capitalize()}: {desc}."
+        conselho = " Leva guarda-chuva." if chuva >= 50 else (" Não deve chover." if chuva < 30 else "")
+        return f"{nome_dia(d).capitalize()}, a probabilidade de chuva é de {chuva}%.{conselho}"
+    if d == hoje:
+        txt = f"Agora estão {td['temp']}° e {(td.get('desc') or '').lower()}. Hoje a máxima é de {x['max']}° e a mínima de {x['min']}°"
+    else:
+        txt = f"{nome_dia(d).capitalize()}: {desc}, máxima de {x['max']}° e mínima de {x['min']}°"
+    if chuva is not None and chuva >= 20:
+        txt += f", com {chuva}% de probabilidade de chuva"
+    return txt + "."
+
+
+def resposta_futebol(t):
+    js = futebol["jogos"]
+    if not js:
+        return "Hoje não há jogos das tuas equipas."
+    vivo = next((j for j in js if j["estado"] == "in"), None)
+    j = vivo or next((j for j in js if j["estado"] == "pre"), None) or js[-1]
+    nos = j["casa"] if j["casa"]["id"] == j["seguida"] else j["fora"]
+    eles = j["fora"] if nos is j["casa"] else j["casa"]
+    g1, g2 = nos["golos"], eles["golos"]
+    if j["estado"] == "pre":
+        hora = dt.datetime.fromtimestamp(j["inicio"]).strftime("%H:%M") if j["inicio"] and j["hora_certa"] else None
+        return f"O {nos['nome']} joga hoje{' às ' + hora if hora else ''} contra o {eles['nome']}, para a {j['liga_nome']}."
+    if j["estado"] == "in":
+        fase = FASES.get(j["fase"])
+        quando_j = "Ao intervalo" if fase == "Intervalo" else (f"Ao minuto {j['relogio'].rstrip(chr(39))}" if j["relogio"] else "Agora")
+        if g1 == g2:
+            return f"{quando_j}, o {nos['nome']} está empatado {g1}–{g2} com o {eles['nome']}."
+        return f"{quando_j}, o {nos['nome']} está a {'ganhar' if g1 > g2 else 'perder'} {g1}–{g2} com o {eles['nome']}."
+    if g1 == g2:
+        return f"O {nos['nome']} empatou {g1}–{g2} com o {eles['nome']}."
+    return f"O {nos['nome']} {'ganhou' if g1 > g2 else 'perdeu'} {g1}–{g2} com o {eles['nome']}."
+
+
+def resposta_github():
+    if not utilizador_gh(load_cfg().get("github")):
+        return "Ainda não tenho o teu utilizador do GitHub. Escreve-o nas Definições."
+    ds = {x["d"]: x for x in github["dias"]}
+    if not ds:
+        return "Ainda não consegui ler o GitHub."
+    ativo = lambda x: bool(x) and ((x["n"] or 0) > 0 if x.get("n") is not None else x["l"] > 0)  # noqa: E731
+    d, seq = dt.date.today(), 0
+    if not ativo(ds.get(d.isoformat())):
+        d -= dt.timedelta(days=1)
+    while seq < 400 and ativo(ds.get(d.isoformat())):
+        seq, d = seq + 1, d - dt.timedelta(days=1)
+    total = github["total"]
+    txt = f"Tens {total} contribuições no último ano" if total is not None else "Não sei o total do último ano"
+    return txt + (f" e {seq} dia{'s' if seq != 1 else ''} seguido{'s' if seq != 1 else ''}." if seq else ", mas hoje ainda não contribuíste.")
+
+
+def resposta_alarmes(t, original):
+    """Criar, listar, apagar ou desligar despertadores, temporizadores e lembretes."""
+    cfg = load_cfg()
+    lista = alarmes_cfg(cfg)
+    agora = dt.datetime.now()
+    lembrete = re.search(r"\blembra(?:r)? me\b", t)
+    coisa = r"\s+(?:\w+\s+){0,3}(?:despertador(?:es)?|alarmes?|temporizador(?:es)?|cronometro|timer|lembretes?)\b"
+    apagar = not lembrete and re.search(r"\b(?:apaga|apagar|cancela|cancelar|remove|remover|tira|elimina|apagues)" + coisa, t)
+    desligar = not lembrete and not apagar and re.search(r"\b(?:desliga|desligar|desativa|desativar)" + coisa, t)
+    ligar = not lembrete and not (apagar or desligar) and re.search(r"\b(?:liga|ligar|ativa|ativar)" + coisa, t)
+    hm = achar_hora(t)
+    temporizador = re.search(r"\b(?:temporizador(?:es)?|cronometro|timer)\b", t)
+    todos = re.search(r"\btod[oa]s\b", t)
+    if apagar or desligar or (ligar and (hm or todos)):
+        if temporizador:
+            alvo = [a for a in lista if a.get("em") and (a.get("nome") or "").startswith("Temporizador")]
+        elif re.search(r"\blembretes?\b", t):
+            alvo = [a for a in lista if a.get("nome") and not a["nome"].startswith("Temporizador")]
+        else:
+            alvo = list(lista)
+        if hm:
+            alvo = [a for a in alvo if (a["h"], a["m"]) == hm]
+        elif not todos and not temporizador:
+            if desligar:
+                alvo = [a for a in alvo if a["ativo"]]
+            if len(alvo) > 1:                          # nao adivinha qual: pergunta
+                return "Qual? Tens às " + lista_falada(sorted({f"{a['h']:02d}:{a['m']:02d}" for a in alvo})[:6]) + ".", \
+                    {"acao": "abrir", "vista": "alarme"}
+        if not alvo:
+            if not lista:
+                return "Não tens despertadores.", None
+            return ("Não encontrei esse despertador." if hm or temporizador else "Não tens despertadores ligados."), None
+        ids = {a["id"] for a in alvo}
+        if apagar and not re.search(r"\btod[oa]s\b", t):
+            gravar_cfg("alarmes", [a for a in lista if a["id"] not in ids])
+            horas_a = lista_falada(sorted({f"{a['h']:02d}:{a['m']:02d}" for a in alvo}))
+            palavra = "temporizador" if temporizador else ("lembrete" if all(a.get("nome") for a in alvo) else "despertador")
+            if temporizador:
+                txt = "Apaguei o temporizador." if len(alvo) == 1 else f"Apaguei os {len(alvo)} temporizadores."
+            else:
+                txt = f"Apaguei o {palavra} das {horas_a}." if len(alvo) == 1 else f"Apaguei os {len(alvo)} {palavra}s das {horas_a}."
+        else:                                          # "apaga todos" so desliga: e facil voltar atras
+            for a in lista:
+                if a["id"] in ids:
+                    a["ativo"] = bool(ligar)
+            gravar_cfg("alarmes", lista)
+            if ligar:
+                txt = "Liguei todos os despertadores." if len(alvo) > 1 else f"Liguei o despertador das {alvo[0]['h']:02d}:{alvo[0]['m']:02d}."
+            else:
+                txt = "Desliguei todos os despertadores." if len(alvo) > 1 else f"Desliguei o despertador das {alvo[0]['h']:02d}:{alvo[0]['m']:02d}."
+        alarme_acordar.set()
+        return txt, {"acao": "alarmes"}
+    if re.search(r"\b(?:quais|que|tenho|lista|mostra|quantos|proximo)\b", t) and not (hm or achar_duracao(t)):
+        ativos = [a for a in lista if a["ativo"]]
+        if not ativos:
+            return "Não tens despertadores ligados.", None
+        prox = min(((proximo_toque(a, agora), a) for a in ativos if proximo_toque(a, agora)), key=lambda x: x[0], default=None)
+        partes = [f"{a['h']:02d}:{a['m']:02d}" + (f" ({a['nome']})" if a.get("nome") else "") for a in ativos[:5]]
+        if len(ativos) > 5:
+            partes.append(f"mais {len(ativos) - 5}")
+        txt = f"Tens {len(ativos)} despertador{'es' if len(ativos) > 1 else ''} ligado{'s' if len(ativos) > 1 else ''}: {lista_falada(partes)}."
+        if prox:
+            txt += f" O próximo toca {nome_dia(prox[0].date())} às {prox[0]:%H:%M}."
+        return txt, {"acao": "abrir", "vista": "alarme"}
+    # criar: temporizador / lembrete daqui a X, ou despertador a uma hora
+    nome = None
+    m = re.search(r"\blembra(?:r)?(?:-|\s)?me\s+(.+)", str(original).lower())
+    if m:
+        resto = m.group(1)
+        for padrao in (r"\b(?:depois de )?amanh[ãa]\b", r"\bhoje\b", r"\b(?:ao )?meio[- ]dia\b", r"\b(?:à )?meia[- ]noite\b",
+                       r"\b(?:daqui a|dentro de|em)\s+\d+\s*h(?:\s*\d{2})?\b",
+                       r"\b(?:daqui a|dentro de|em)\s+[\w\s]{1,30}?\b(?:minutos?|horas?|segundos?)\b(?:\s+e\s+meia)?",
+                       r"(?:\b(?:às|as|à|a|pelas|para as)\s+)?\b\d{1,2}(?:[:h]\d{2}|\s*h(?:oras)?)?(?:\s+e\s+(?:meia|um quarto|\d{1,2}))?"
+                       r"(?:\s+da\s+(?:manhã|manha|tarde|noite))?\b",
+                       r"\b(?:às|as|pelas)\s+(?:uma|duas|três|tres|quatro|cinco|seis|sete|oito|nove|dez|onze|doze)\b(?:\s+e\s+(?:meia|um quarto))?"
+                       r"(?:\s+da\s+(?:manhã|manha|tarde|noite))?",
+                       r"\b(?:na|no)\s+(?:segunda|terça|terca|quarta|quinta|sexta|sábado|sabado|domingo)(?:-feira)?\b"):
+            resto = re.sub(padrao, " ", resto)
+        resto = re.sub(r"\s+", " ", resto).strip(" .,!?")
+        resto = re.sub(r"^(?:de|da|do|que|para|a)\s+", "", resto).strip(" .,!?")
+        nome = (resto[:1].upper() + resto[1:])[:60] if resto else None
+    dur = achar_duracao(t)
+    if dur and (temporizador or nome or re.search(r"\b(?:daqui a|dentro de|avisa|chama|acorda|desperta|lembra)\b", t)):
+        quando_t = time.time() + dur
+        q = dt.datetime.fromtimestamp(quando_t)
+        txt_dur = dur_texto(dur)
+        rotulo = nome or f"Temporizador de {txt_dur}"
+        erro = guardar_alarme({"h": q.hour, "m": q.minute, "em": quando_t, "nome": rotulo, "dias": []})
+        if erro:
+            return erro, None
+        if nome:
+            return f"Está bem, lembro-te de {nome[0].lower() + nome[1:]} daqui a {txt_dur}.", {"acao": "alarmes"}
+        return f"Temporizador de {txt_dur} a contar. Toca às {q:%H:%M}.", {"acao": "alarmes"}
+    if not hm:
+        if re.search(r"\b(?:acorda|desperta|despertador|alarme|lembra)\b", t):
+            return "A que horas? Diz, por exemplo, «acorda-me às sete e meia».", None
+        return None, None
+    h, mi = hm
+    rep = achar_dias_repetidos(t)
+    d = None if rep else achar_dia(t)
+    igual = next((a for a in lista if (a["h"], a["m"]) == (h, mi) and a["dias"] == (rep or []) and not a.get("em")
+                  and not nome and not d), None)
+    if igual:
+        if not igual["ativo"]:
+            igual["ativo"] = True
+            gravar_cfg("alarmes", lista)
+            alarme_acordar.set()
+        return f"Já tinhas um despertador para as {h:02d}:{mi:02d}. Está ligado.", {"acao": "alarmes"}
+    dados = {"h": h, "m": mi, "dias": rep or [], "nome": nome}
+    if d:                                              # "amanha as 7", "na sexta as 8": toca so nesse dia
+        q = dt.datetime.combine(d, dt.time(h, mi))
+        if q <= agora:
+            return "Essa hora já passou.", None
+        dados["em"] = q.timestamp()
+    erro = guardar_alarme(dados)
+    if erro:
+        return erro, None
+    hora_txt = f"{h:02d}:{mi:02d}"
+    if nome:
+        quando_n = (nome_dia(d) + " " if d else "") + f"às {hora_txt}"
+        return f"Está bem, lembro-te de {nome[0].lower() + nome[1:]} {quando_n}.", {"acao": "alarmes"}
+    if rep:
+        return f"Despertador para as {hora_txt}, {diastexto_py(rep)}.", {"acao": "alarmes"}
+    prox = proximo_toque({"h": h, "m": mi, "dias": [], "em": dados.get("em")}, agora)
+    return f"Despertador para {nome_dia(prox.date(), simples=True) if prox else 'amanhã'} às {hora_txt}.", {"acao": "alarmes"}
+
+
+def diastexto_py(dias):
+    if len(dias) == 7:
+        return "todos os dias"
+    if dias == [0, 1, 2, 3, 4]:
+        return "nos dias úteis"
+    if dias == [5, 6]:
+        return "ao fim de semana"
+    return "às " + lista_falada([DIAS_SEMANA[i] + "s" if i < 5 else ("sábados" if i == 5 else "domingos") for i in dias])
+
+
+def responder(texto):
+    """O pedido (texto reconhecido) -> {'texto', 'fala', 'acao'}. acao diz a pagina o que mostrar, se for o caso."""
+    original = str(texto or "").strip()
+    t = normalizar_pedido(original)
+    txt, acao = responder_texto(t, original)
+    return {"texto": txt, "fala": para_falar(txt), "acao": acao, "ouvi": original}
+
+
+def responder_texto(t, original):  # noqa: PLR0911, PLR0912
+    cfg, agora = load_cfg(), dt.datetime.now()
+    if not t:
+        return "Diz-me o que precisas.", None
+    # 1) despertador a tocar
+    if alarme["a_tocar"]:
+        if re.search(r"\b(?:adia|adiar|soneca|mais \d+ minutos|mais um bocadinho|mais um pouco)\b", t):
+            parar_alarme(adiar=True)
+            return f"Adiado {int(num(cfg, 'soneca_min'))} minutos.", None
+        if re.search(r"\b(?:para|pare|parar|chega|cala|desliga|acordei|ja estou acordado|ja acordei|ok|obrigado)\b", t):
+            parar_alarme()
+            return "Despertador parado. Bom dia!" if agora.hour < 12 else "Despertador parado.", None
+    # 2) despertadores, temporizadores e lembretes
+    if re.search(r"\b(?:despertador(?:es)?|alarmes?|acorda|acordar|desperta|temporizador(?:es)?|cronometro|timer|lembretes?|"
+                 r"avisa me|lembra me|lembrar me|chama me|lembra)\b", t) or \
+            (achar_duracao(t) and re.search(r"\b(?:avisa|chama|toca)\b", t)):
+        txt, acao = resposta_alarmes(t, original)
+        if txt:
+            return txt, acao
+    # 3) computador
+    if re.search(r"\b(?:computador|pc)\b", t):
+        if re.search(r"\b(?:liga|ligar|ligues|acende|arranca|acorda)\b", t) and not re.search(r"\b(?:esta|estara)\b", t):
+            if estado["ligado"] is True:
+                return "O computador já está ligado.", {"acao": "abrir", "vista": "pc"}
+            try:
+                ligar_pc(cfg)
+            except Exception as e:  # noqa: BLE001
+                return f"Não consegui ligar o computador: {e}.", None
+            return "Está bem, a ligar o computador.", {"acao": "abrir", "vista": "pc"}
+        if re.search(r"\b(?:desliga|desligar|encerra|apaga)\b", t):
+            return "Daqui só consigo ligar o computador, não o consigo desligar.", None
+        if estado["ligado"] is None:
+            return "Ainda não sei se o computador está ligado.", {"acao": "abrir", "vista": "pc"}
+        return ("O computador está ligado." if estado["ligado"] else "O computador está desligado."), {"acao": "abrir", "vista": "pc"}
+    # 4) horas e data
+    if re.search(r"\bque horas (?:sao|e que sao)\b|^horas$|\bdiz me as horas\b|^que horas$|\bhoras sao\b", t):
+        verbo = "É" if agora.hour in (0, 1, 12) else "São"
+        return f"{verbo} {agora:%H:%M}.", None
+    if re.search(r"\b(?:que dia e hoje|que dia e|em que dia estamos|data de hoje|que data|dia do mes)\b", t):
+        return f"Hoje é {DIAS_SEMANA[agora.weekday()]}{'' if agora.weekday() >= 5 else '-feira'}, {agora.day} de {MESES[agora.month - 1]}.", None
+    # 5) navegar no painel
+    if re.search(r"^(?:fecha|volta|sai|cancela|esquece|nada)\b|\bvolta ao inicio\b", t):
+        return "Está bem.", {"acao": "fechar"}
+    abrir = re.search(r"\b(?:mostra|mostrar|abre|abrir|ver|vai para|mostra me)\b", t)
+    if abrir:
+        for padrao, vista, nome_v in ((r"\bgithub\b", "github", "o GitHub"),
+                                      (r"\b(?:definicoes|configuracoes|opcoes)\b", "def", "as definições"),
+                                      (r"\b(?:despertadores|alarmes)\b", "alarme", "os despertadores"),
+                                      (r"\b(?:previsao|tempo|meteorologia)\b", "tempo", "a previsão"),
+                                      (r"\b(?:computador|pc)\b", "pc", "o computador")):
+            if re.search(padrao, t):
+                txt_v = resposta_tempo(t) if vista == "tempo" else f"Aqui tens {nome_v}."
+                return txt_v, {"acao": "abrir", "vista": vista}
+        d = achar_dia(t)
+        if d and re.search(r"\b(?:agenda|calendario|eventos|dia)\b", t):
+            return resposta_agenda(t), {"acao": "dia", "k": d.isoformat()}
+    # 6) tempo
+    if re.search(r"\b(?:tempo|chover|chuva|chove|frio|calor|temperatura|graus|meteorologia|previsao|nublado|"
+                 r"guarda chuva|sol)\b", t) and not re.search(r"\b(?:quanto tempo|tempo falta)\b", t):
+        return resposta_tempo(t), None
+    # 7) futebol
+    times = {w for e in cfg.get("futebol") or [] for w in re.findall(r"\w{4,}", sem_acentos(str(e.get("nome") or "").lower()))}
+    if re.search(r"\b(?:jogo|jogos|futebol|resultado|golos?|marcou|joga|jogam|selecao)\b", t) or \
+            any(re.search(r"\b" + re.escape(n) + r"\b", t) for n in times):
+        return resposta_futebol(t), None
+    # 8) GitHub
+    if re.search(r"\b(?:github|contribuicoes|contribuicao|commits?)\b", t):
+        return resposta_github(), {"acao": "abrir", "vista": "github"}
+    # 9) agenda
+    if re.search(r"\b(?:agenda|eventos?|compromissos?|marcado|marcada|reuni(?:ao|oes)|calendario|aniversarios?|"
+                 r"tenho (?:hoje|amanha|alguma|algo|que fazer)|o que (?:e que )?tenho|planos)\b", t):
+        d = achar_dia(t)
+        return resposta_agenda(t), ({"acao": "dia", "k": d.isoformat()} if d else None)
+    # 10) atualizar
+    if re.search(r"\b(?:atualiza|atualizar|refresca)\b", t):
+        github_acordar.set()
+        cal_acordar.set()
+        tempo_acordar.set()
+        return "A atualizar o calendário, o tempo e o GitHub.", None
+    # 11) conversa
+    if re.search(r"\b(?:o que (?:e que )?sabes fazer|ajuda|que comandos|o que (?:e que )?posso (?:te )?(?:pedir|dizer)|"
+                 r"como funcionas)\b", t):
+        return ("Posso dizer as horas, o tempo e a tua agenda, criar despertadores, temporizadores e lembretes, "
+                "ligar o computador, dar o resultado do jogo e as contribuições do GitHub. Por exemplo: "
+                "«acorda-me amanhã às sete e meia» ou «vai chover amanhã?»."), None
+    if re.search(r"\b(?:obrigad[oa]|valeu|agradecido)\b", t):
+        return "De nada!", None
+    if re.search(r"\b(?:como te chamas|quem es|o teu nome|como e que te chamas)\b", t):
+        return f"Chamo-me {nome_assistente()}. Sou o assistente deste ecrã.", None
+    if re.search(r"\b(?:como estas|tudo bem|esta tudo bem)\b", t):
+        return "Tudo bem, obrigado! Em que posso ajudar?", None
+    if re.search(r"\b(?:piada|anedota)\b", t):
+        return PIADAS[int(time.time()) % len(PIADAS)], None
+    if re.search(r"^(?:ola|oi|bom dia|boa tarde|boa noite|ei|hey)\b", t) or t in ("ola", "oi"):
+        cumprimento = "Bom dia" if 5 <= agora.hour < 13 else ("Boa tarde" if 13 <= agora.hour < 20 else "Boa noite")
+        return f"{cumprimento}! Em que posso ajudar?", None
+    return "Desculpa, não percebi. Experimenta, por exemplo, «que tempo vai fazer amanhã?» ou «acorda-me às sete e meia».", None
+
+
+# --- perceber o pedido: o Gemini (conta Google, gratis com uma chave). O telemovel so ouve a palavra "Painel"; o pedido
+# que vem a seguir e gravado e enviado para la, em portugues.
+GEMINI_URL = os.environ.get("PAINEL_GEMINI_URL", "https://generativelanguage.googleapis.com")
+GEMINI_PROMPT = ("Transcreve, palavra por palavra, o que a pessoa diz nesta gravação, em português de Portugal. "
+                 "A gravação pode começar pela palavra «{nome}», que é o nome do assistente. Responde apenas com a "
+                 "transcrição, sem aspas nem comentários, e sem responder ao pedido. Se não houver fala, responde só: -")
+_apis = {}
+
+
+API_PARADA = 40          # s: uma ligacao parada ha mais tempo pode ter sido cortada pelo caminho; abre-se outra
+
+
+def _api_de(base):
+    u = urllib.parse.urlsplit(base)
+    return u, _apis.setdefault(u.netloc, {"c": None, "t": 0, "lock": threading.Lock()})
+
+
+def _ligacao(base, tempo):
+    """A ligacao (aberta) a este servidor; abre uma nova se nao houver ou se esteve parada demasiado tempo."""
+    import http.client
+    u, lig = _api_de(base)
+    if lig["c"] is not None and time.time() - lig["t"] > API_PARADA:
+        try:
+            lig["c"].close()
+        except Exception:  # noqa: BLE001
+            pass
+        lig["c"] = None
+    if lig["c"] is None:
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        lig["c"] = cls(u.netloc, timeout=tempo)
+    lig["c"].timeout = tempo
+    return u, lig
+
+
+def fechar_api(base):
+    """Fecha a ligacao aberta a este servidor (se houver)."""
+    lig = _api_de(base)[1]
+    with lig["lock"]:
+        if lig["c"] is not None:
+            try:
+                lig["c"].close()
+            except Exception:  # noqa: BLE001
+                pass
+            lig["c"] = None
+
+
+def aquecer_api(base):
+    """Abre ja a ligacao (DNS + TLS, ~0,3-1 s num telemovel lento) enquanto a pessoa ainda esta a falar."""
+    import http.client
+    u, lig = _api_de(base)
+    if not lig["lock"].acquire(blocking=False):
+        return                                         # ja esta a ser usada
+    try:
+        if lig["c"] is not None and time.time() - lig["t"] <= API_PARADA:
+            return
+        u, lig = _ligacao(base, 20)
+        if lig["c"].sock is None:
+            lig["c"].connect()
+        lig["t"] = time.time()
+    except (OSError, http.client.HTTPException):
+        lig["c"] = None
+    finally:
+        lig["lock"].release()
+
+
+def api_pedido(base, metodo, caminho, corpo=None, cab=None, tempo=20):
+    """Pedido HTTPS numa ligacao que fica aberta entre pedidos (poupa ~0,3 s de cada vez). Devolve (estado, json)."""
+    import http.client
+    u, lig = _api_de(base)
+    cab = {"User-Agent": "painel-maze-comet", **(cab or {})}
+    with lig["lock"]:
+        for tentativa in range(2):
+            try:
+                u, lig = _ligacao(base, tempo)
+                lig["c"].request(metodo, u.path.rstrip("/") + caminho, body=corpo, headers=cab)
+                r = lig["c"].getresponse()
+                dados = r.read()
+                lig["t"] = time.time()
+                try:
+                    return r.status, json.loads(dados.decode("utf-8") or "{}")
+                except ValueError:
+                    return r.status, {}
+            except (OSError, http.client.HTTPException) as e:
+                try:
+                    lig["c"].close()
+                except Exception:  # noqa: BLE001
+                    pass
+                lig["c"] = None
+                if tentativa or isinstance(e, TimeoutError):   # tempo esgotado: repetir so dobrava a espera de quem fala a seguir
+                    raise
+    return 0, {}
+
+
+def gemini_modelos(chave):
+    """Os modelos Gemini desta chave, do mais indicado para transcrever (rapido e barato) para o menos."""
+    estado_h, d = api_pedido(GEMINI_URL, "GET", "/v1beta/models?pageSize=200", cab={"x-goog-api-key": chave}, tempo=15)
+    if estado_h != 200:
+        return estado_h, []
+    nomes = [m.get("name", "").split("/")[-1] for m in d.get("models") or []
+             if "generateContent" in (m.get("supportedGenerationMethods") or [])]
+    nomes = [n for n in nomes if n.startswith("gemini") and not re.search(r"tts|image|live|embed|thinking|computer|robot", n)]
+
+    def ordem(n):
+        versao = [int(x) for x in re.findall(r"\d+", n.split("-", 2)[1] if "-" in n else "0")] or [0]
+        tipo = 0 if "flash-lite" in n else (1 if "flash" in n else 2)
+        return (tipo, "preview" in n or "exp" in n, [-v for v in versao], len(n))
+    return 200, sorted(nomes, key=ordem)
+
+
+def transcrever_gemini(wav, cfg, repetir=True):
+    chave, modelo = cfg.get("voz_gemini_chave"), cfg.get("voz_gemini_modelo") or "gemini-flash-lite-latest"
+    corpo = json.dumps({"contents": [{"parts": [{"inline_data": {"mime_type": "audio/wav", "data": base64.b64encode(wav).decode()}},
+                                                {"text": GEMINI_PROMPT.replace("{nome}", nome_assistente(cfg))}]}],
+                        "generationConfig": {"temperature": 0, "maxOutputTokens": 200}}).encode()
+    try:
+        estado_h, d = api_pedido(GEMINI_URL, "POST", f"/v1beta/models/{modelo}:generateContent", corpo,
+                                 {"x-goog-api-key": chave, "Content-Type": "application/json"})
+    except OSError as e:
+        raise RuntimeError("sem ligação à internet") from e
+    erro = str((d.get("error") or {}).get("message") or "")
+    if estado_h == 404 and repetir:                    # o modelo deixou de existir: escolhe outro e tenta de novo
+        _, nomes = gemini_modelos(chave)
+        if nomes and nomes[0] != modelo:
+            gravar_cfg("voz_gemini_modelo", nomes[0])
+            return transcrever_gemini(wav, load_cfg(), repetir=False)
+    if estado_h in (400, 401, 403) and re.search(r"api.?key|permission|denied", erro, re.I):
+        raise RuntimeError("a Google recusou a chave (no Termux: python painel.py --voz gemini)")
+    if estado_h == 429 and repetir:                    # cada modelo tem o seu limite gratuito: tenta o seguinte
+        _, nomes = gemini_modelos(chave)
+        outros = [n for n in nomes if n != modelo][:1]
+        if outros:
+            log(f"Assistente: o {modelo} chegou ao limite; tento o {outros[0]}")
+            return transcrever_gemini(wav, dict(cfg, voz_gemini_modelo=outros[0]), repetir=False)
+    if estado_h == 429:
+        raise RuntimeError("chegaste ao limite gratuito do Gemini; tenta daqui a um bocado")
+    if estado_h != 200:
+        raise RuntimeError(f"o Gemini respondeu {estado_h}: {erro[:120]}")
+    partes = ((d.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+    texto = " ".join(str(p.get("text") or "") for p in partes).strip().strip('"«»“” ')
+    return "" if texto in ("-", "—", "") or re.fullmatch(r"\(?(sil[eê]ncio|sem fala|nada)\)?\.?", texto, re.I) else texto
+
+
+def wav_teste(segundos=0.8):
+    """Um WAV curto, quase silencioso (para medir quanto cada modelo demora a responder)."""
+    n = int(16000 * segundos)
+    dados = bytes(b for _ in range(n) for b in (int.from_bytes(os.urandom(1), "little") % 7).to_bytes(2, "little", signed=True))
+    return (b"RIFF" + (36 + 2 * n).to_bytes(4, "little") + b"WAVEfmt " + (16).to_bytes(4, "little") + (1).to_bytes(2, "little")
+            + (1).to_bytes(2, "little") + (16000).to_bytes(4, "little") + (32000).to_bytes(4, "little") + (2).to_bytes(2, "little")
+            + (16).to_bytes(2, "little") + b"data" + (2 * n).to_bytes(4, "little") + dados)
+
+
+def medir_modelos_gemini(chave=None, mostrar=print):
+    """Experimenta os modelos mais indicados com um som curto e fica com o que responde mais depressa."""
+    cfg = load_cfg()
+    chave = chave or cfg.get("voz_gemini_chave")
+    if not chave:
+        return None
+    estado_h, nomes = gemini_modelos(chave)
+    if estado_h != 200 or not nomes:
+        return None
+    wav, tempos = wav_teste(), {}
+    for nome in nomes[:4]:
+        for _ in range(2):
+            t0 = time.time()
+            try:
+                transcrever_gemini(wav, dict(cfg, voz_gemini_chave=chave, voz_gemini_modelo=nome), repetir=False)
+            except Exception:  # noqa: BLE001 (este modelo nao serve: fica de fora)
+                tempos.pop(nome, None)
+                break
+            tempos[nome] = min(tempos.get(nome, 99), time.time() - t0)
+    if not tempos:
+        return None
+    melhor = min(tempos, key=tempos.get)
+    gravar_cfg("voz_gemini_modelo", melhor)
+    gravar_cfg("voz_gemini_medido", int(time.time()))
+    mostrar("Gemini: " + ", ".join(f"{n} {t:.2f} s" for n, t in sorted(tempos.items(), key=lambda x: x[1]))
+            + f" -> uso o {melhor}")
+    return melhor
+
+
+def loop_medir_gemini():
+    """Uma vez por mes (e no primeiro arranque com chave), volta a ver qual e o modelo mais rapido."""
+    while True:
+        cfg = load_cfg()
+        if cfg.get("voz_gemini_chave") and time.time() - float(cfg.get("voz_gemini_medido") or 0) > 30 * 86400:
+            time.sleep(20)                             # deixa o painel arrancar primeiro
+            try:
+                medir_modelos_gemini(mostrar=lambda t: log("Assistente: " + t))
+            except Exception as e:  # noqa: BLE001
+                log(f"Assistente: não consegui medir os modelos do Gemini: {e}")
+            gravar_cfg("voz_gemini_medido", int(time.time()))   # mesmo que falhe, so tenta outra vez daqui a um mes
+        time.sleep(6 * 3600)
+
+
+def transcrever(wav):
+    """Audio (WAV) -> texto em portugues, pelo Gemini."""
+    cfg = load_cfg()
+    if not cfg.get("voz_gemini_chave"):
+        raise RuntimeError("falta a chave do Gemini (no Termux: python painel.py --voz gemini)")
+    return transcrever_gemini(wav, cfg)
+
+
+def e_chamada(palavra, nome="painel"):
+    """A palavra parece o nome? (a transcricao as vezes escreve Panel, Painéis, Pinel... em vez de Painel)"""
+    p = sem_acentos(palavra.lower()).strip(".,!?;:«»\"' ")
+    nome = sem_acentos(nome.lower())
+    if p == nome or (nome == "painel" and p in ("paineis", "panel", "pinel", "painei", "painell", "paine", "pine")):
+        return True
+    import difflib
+    return len(nome) >= 4 and difflib.SequenceMatcher(None, p, nome).ratio() >= 0.8
+
+
+def tirar_chamada(texto, nome=None):
+    """'Painel, que horas sao?' -> (True, 'que horas sao?'). Procura o nome nas 3 primeiras palavras."""
+    palavras = str(texto or "").split()
+    partes = (nome or nome_assistente()).split()
+    for i in range(min(3, len(palavras))):
+        bloco = palavras[i:i + len(partes)]
+        if len(bloco) == len(partes) and all(e_chamada(p, n) for p, n in zip(bloco, partes)):
+            return True, " ".join(palavras[i + len(partes):]).strip(" ,.!?")
+    return False, str(texto or "").strip()
+
+
+def voz_instalada():
+    return os.path.isfile(VOZ_JS) and os.path.isfile(VOZ_MODELO)
+
+
+_vocab = {"m": None, "t": None}
+
+
+def vocabulario():
+    """O que o reconhecedor do telemovel conhece. Nos modelos pequenos do Vosk as palavras estao dentro do Gr.fst
+    (cada uma guardada como comprimento + letras); noutros ha um graph/words.txt. Devolve ("lista", set) ou
+    ("fst", bytes), ou None se nao der para ver."""
+    if not voz_instalada():
+        return None
+    m = os.stat(VOZ_MODELO).st_mtime
+    if _vocab["m"] == m:
+        return _vocab["t"]
+    res = None
+    try:
+        import tarfile
+        with tarfile.open(VOZ_MODELO, "r:gz") as t:
+            for x in t:
+                if not x.isfile():
+                    continue
+                if x.name.endswith("/words.txt"):
+                    f = t.extractfile(x)
+                    res = ("lista", {ln.split()[0] for ln in f.read().decode("utf-8", "replace").splitlines() if ln.strip()})
+                    break
+                if x.name.endswith(("/Gr.fst", "/HCLG.fst")) and res is None:
+                    res = ("fst", t.extractfile(x).read(24_000_000))   # a tabela das palavras vem no inicio
+    except Exception as e:  # noqa: BLE001 (tarfile.ReadError, zlib.error...: so serve para avisar, nunca para parar)
+        log(f"Assistente: não consegui ler as palavras do modelo: {e}")
+    _vocab.update(m=m, t=res)
+    return res
+
+
+def palavra_conhecida(p):
+    """True/False: o reconhecedor conhece esta palavra? None: nao deu para saber."""
+    v = vocabulario()
+    if not v:
+        return None
+    if v[0] == "lista":
+        return p in v[1]
+    b = p.encode("utf-8")
+    return (len(b).to_bytes(4, "little") + b) in v[1]
+
+
+def validar_nome(texto):
+    """Devolve (nome, erro). O nome tem de ser 1 ou 2 palavras que o reconhecedor conheca, e pouco comuns."""
+    n = " ".join(str(texto or "").split())
+    if not n:
+        return VOZ_NOME, None
+    if not re.fullmatch(r"[^\W\d_]+(?: [^\W\d_]+)?", n) or len(n.replace(" ", "")) < 4 or len(n) > 24:
+        return None, "O nome tem de ter 1 ou 2 palavras, só com letras (pelo menos 4)."
+    if sem_acentos(n.lower()) in NOMES_COMUNS:
+        return None, f"«{n}» diz-se muito em conversa: escolhe uma palavra menos comum."
+    for p in n.lower().split():
+        if palavra_conhecida(p) is False:
+            return None, f"O reconhecedor do telemóvel não conhece a palavra «{p}». Escolhe outra palavra portuguesa."
+    return n[0].upper() + n[1:], None
+
+
+def voz_para_pagina(cfg):
+    inst = voz_instalada()
+    return {"falar": cfg.get("voz_falar", True) is not False, "chamar": bool(cfg.get("voz_chamar")) and inst,
+            "google": bool(cfg.get("voz_google")),    # perceber o pedido com o Google (so no config.json; ver README)
+            "nuvem": bool(cfg.get("voz_gemini_chave")),   # perceber o pedido na Internet
+            "nome": nome_assistente(cfg), "vel": num(cfg, "voz_velocidade") / 100, "tom": num(cfg, "voz_tom") / 100,
+            "voz": str(cfg.get("voz_escolha") or ""),
+            "instalado": inst, "v": int(os.stat(VOZ_MODELO).st_mtime) if inst else 0,
+            "tts": bool(shutil.which("termux-tts-speak"))}
+
+
+def descarregar_ficheiro(url, destino, nome):
+    """Descarrega para 'destino' mostrando o progresso. Devolve o sha256."""
+    pedido = urllib.request.Request(url, headers={"User-Agent": "painel-maze-comet"})
+    h = hashlib.sha256()
+    with urllib.request.urlopen(pedido, timeout=60) as r, open(destino, "wb") as f:
+        total, feito, mostrado = int(r.headers.get("Content-Length") or 0), 0, -1
+        while True:
+            b = r.read(256 * 1024)
+            if not b:
+                break
+            f.write(b)
+            h.update(b)
+            feito += len(b)
+            pct = feito * 100 // total if total else -1
+            if pct != mostrado and (pct < 0 or pct % 10 == 0):
+                print(f"\r  {nome}: {feito // 1048576} MB" + (f" ({pct} %)" if pct >= 0 else ""), end="", flush=True)
+                mostrado = pct
+    print()
+    return h.hexdigest()
+
+
+def converter_modelo(zip_caminho, destino):
+    """Passa o modelo (.zip) para .tar.gz, que e o que o navegador le, com tudo dentro de uma pasta 'modelo/'.
+    Aceita os dois formatos do Vosk: o novo (am/final.mdl, conf/, graph/) e o antigo, com os ficheiros soltos
+    (final.mdl, HCLr.fst, mfcc.conf...), que e o do modelo pequeno de portugues."""
+    import tarfile
+    import zipfile
+    with zipfile.ZipFile(zip_caminho) as zf:
+        infos = [i for i in zf.infolist() if not i.filename.startswith("__MACOSX") and "/." not in "/" + i.filename]
+        mdl = next((i.filename for i in infos if i.filename.endswith("final.mdl")), None)
+        if not mdl:
+            amostra = ", ".join(i.filename for i in infos[:8])
+            raise RuntimeError(f"o modelo descarregado não tem o formato esperado (tem: {amostra}…)")
+        raiz = mdl[:-len("final.mdl")]
+        if raiz.endswith("am/"):
+            raiz = raiz[:-3]
+        dentro = [i for i in infos if i.filename.startswith(raiz) and i.filename != raiz]
+        if not any(i.filename.endswith(".fst") for i in dentro):
+            raise RuntimeError("o modelo descarregado está incompleto (faltam os ficheiros .fst)")
+        with tarfile.open(destino, "w:gz", compresslevel=6) as tf:
+            topo = tarfile.TarInfo("modelo")
+            topo.type, topo.mode, topo.mtime = tarfile.DIRTYPE, 0o755, int(time.time())
+            tf.addfile(topo)
+            for info in dentro:
+                ti = tarfile.TarInfo("modelo/" + info.filename[len(raiz):].rstrip("/"))
+                ti.mtime = int(time.time())
+                if info.is_dir():
+                    ti.type, ti.mode = tarfile.DIRTYPE, 0o755
+                    tf.addfile(ti)
+                else:
+                    ti.size, ti.mode = info.file_size, 0o644
+                    with zf.open(info) as src:
+                        tf.addfile(ti, src)
+
+
+def instalar_voz():
+    """Descarrega o reconhecedor (vosk-browser) e o modelo de portugues para a pasta voz/, uma so vez."""
+    import tarfile
+    import zipfile
+    os.makedirs(VOZ_DIR, exist_ok=True)
+    tmp_js, zip_modelo = os.path.join(VOZ_DIR, "vosk.tgz.tmp"), os.path.join(VOZ_DIR, "modelo.zip")
+    try:
+        if os.path.isfile(VOZ_JS):
+            print("1/2 O reconhecedor já está instalado.")
+        else:
+            print("1/2 O reconhecedor (cerca de 2 MB)…")
+            sha = descarregar_ficheiro(VOSK_JS_URL, tmp_js, "vosk-browser")
+            if "PAINEL_VOSK_JS_URL" not in os.environ and sha != VOSK_JS_SHA256:
+                raise RuntimeError("o ficheiro descarregado não é o esperado (assinatura diferente); não instalei nada")
+            with tarfile.open(tmp_js, "r:gz") as tf:
+                js = tf.extractfile("package/dist/vosk.js").read()
+            with open(VOZ_JS + ".tmp", "wb") as f:
+                f.write(js)
+            os.replace(VOZ_JS + ".tmp", VOZ_JS)
+        try:                                           # se ja foi descarregado antes (e esta inteiro), aproveita-o
+            with zipfile.ZipFile(zip_modelo) as zf:
+                inteiro = zf.testzip() is None
+        except (OSError, zipfile.BadZipFile):
+            inteiro = False
+        if inteiro:
+            print("2/2 O modelo de português já foi descarregado; a prepará-lo…")
+        else:
+            print("2/2 O modelo de português (cerca de 32 MB)…")
+            descarregar_ficheiro(VOSK_MODELO_URL, zip_modelo + ".tmp", "modelo")
+            os.replace(zip_modelo + ".tmp", zip_modelo)
+        converter_modelo(zip_modelo, VOZ_MODELO + ".tmp")
+        os.replace(VOZ_MODELO + ".tmp", VOZ_MODELO)
+        os.remove(zip_modelo)                          # ja nao e preciso (so fica se algo falhar, para nao repetir)
+    finally:
+        for f in (tmp_js, zip_modelo + ".tmp", VOZ_JS + ".tmp", VOZ_MODELO + ".tmp"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+
+def configurar_voz(args):
+    acao = (args or ["estado"])[0].lower()
+    if acao == "instalar":
+        try:
+            instalar_voz()
+        except Exception as e:  # noqa: BLE001
+            print("Não consegui instalar:", msg_erro(e, ""))
+            return 1
+        gravar_cfg("voz_chamar", True)
+        print(f"Pronto. O assistente ficou ligado (Definições do painel → Assistente): diz «{nome_assistente()}» e faz o pedido.")
+        print("Da primeira vez, a página demora uns segundos a preparar o modelo.")
+        return 0
+    if acao in ("apagar", "desinstalar"):
+        shutil.rmtree(VOZ_DIR, ignore_errors=True)
+        gravar_cfg("voz_chamar", False)
+        print("Apaguei o reconhecedor e o modelo. O assistente ficou desligado.")
+        return 0
+    if acao == "gemini":
+        if len(args) > 1 and args[1] in ("rapido", "rápido", "medir"):
+            return 0 if medir_modelos_gemini() else 1
+        if len(args) > 1 and args[1] in ("apagar", "desligar"):
+            gravar_cfg("voz_gemini_chave", "")
+            print("Apaguei a chave do Gemini.")
+            return 0
+        import getpass
+        print("1. No telemóvel ou no PC, abre https://aistudio.google.com/apikey com a tua conta Google")
+        print("   (a mesma do Calendar) e aceita os termos, se aparecerem.")
+        print("2. Carrega em «Create API key» (ou «Criar chave de API») e copia a chave (começa por AIza).")
+        chave = getpass.getpass("3. Cola aqui a chave (não aparece no ecrã) e carrega Enter: ").strip()
+        if not chave:
+            print("Não escreveste nada; não mudei nada.")
+            return 1
+        try:
+            estado_h, nomes = gemini_modelos(chave)
+        except OSError as e:
+            print("Não consegui falar com a Google:", msg_erro(e, ""))
+            return 1
+        if estado_h in (400, 401, 403):
+            print("A Google não aceitou essa chave. Confirma que a copiaste toda.")
+            return 1
+        if estado_h != 200 or not nomes:
+            print(f"A Google respondeu {estado_h} e não encontrei nenhum modelo Gemini; tenta outra vez daqui a pouco.")
+            return 1
+        gravar_cfg("voz_gemini_chave", chave)
+        gravar_cfg("voz_gemini_modelo", nomes[0])
+        print(f"A chave funciona ({chave[:4]}…{chave[-4:]}). A ver qual é o modelo mais rápido…")
+        try:
+            medir_modelos_gemini(chave)
+        except Exception as e:  # noqa: BLE001
+            print("Não consegui medir os modelos (fico com o", nomes[0] + "):", msg_erro(e, ""))
+        print("O assistente passa a perceber os pedidos com o Gemini.")
+        return 0
+    if acao == "teste":
+        frase = " ".join(args[1:]) or input("Escreve um pedido (como se o dissesses): ")
+        r = responder(frase)
+        print("Resposta:", r["texto"])
+        if r["acao"]:
+            print("No ecrã:", r["acao"])
+        return 0
+    print(f"Chamar por «{nome_assistente()}»: " + ("instalado" if voz_instalada() else "não instalado")
+          + "\nPerceber os pedidos com o Gemini: " + ("sim" if load_cfg().get("voz_gemini_chave") else "não")
+          + "\nUso: python painel.py --voz instalar | apagar | gemini | gemini apagar | teste \"que horas são\"")
+    return 0
+
+
 # ----------------------------------------------------------------- definicoes (no proprio painel)
 # O que se pode mudar no ecra de Definicoes. Os enderecos secretos do calendario e os tokens nao passam por aqui:
 # continuam a entrar so pelo Termux.
 NUMEROS = {"noite_espera_min": (0, 60), "pc_verificar_min": (1, 60), "calendario_min": (5, 240), "tempo_min": (10, 240),
            "meses_agenda": (1, 12), "brilho_noite": (1, 100), "brilho_transicao_min": (0, 240), "futebol_seg": (3, 60),
-           "soneca_min": (1, 30), "alarme_max_min": (1, 60)}
+           "soneca_min": (1, 30), "alarme_max_min": (1, 60), "voz_velocidade": (60, 150), "voz_tom": (60, 150)}
 HORAS = ("noite_inicio", "noite_fim", "dia_inicio", "dia_fim", "brilho_inicio")   # "HH:MM", ou None = desligado
 BOTOES = {"pc": "Computador", "github": "GitHub", "alarme": "Despertadores"}
 
@@ -1763,6 +2925,10 @@ def definicoes_para_pagina():
     v["botoes"] = botoes_cfg(cfg)
     v["lingua"] = lingua_cfg(cfg)
     v["protecao_ecra"] = cfg.get("protecao_ecra", True) is not False
+    v["voz_falar"] = cfg.get("voz_falar", True) is not False
+    v["voz_chamar"] = bool(cfg.get("voz_chamar"))
+    v["voz_nome"] = nome_assistente(cfg)
+    v["voz_escolha"] = str(cfg.get("voz_escolha") or "")
     v["tempo"] = cfg["tempo"].get("nome") if isinstance(cfg.get("tempo"), dict) else None
     v["futebol"] = [{"id": str(e.get("id") or ""), "nome": str(e.get("nome") or ""), "ligas": list(e.get("ligas") or []),
                      "ativo": e.get("ativo", True) is not False} for e in cfg.get("futebol") or [] if isinstance(e, dict)]
@@ -1775,7 +2941,7 @@ def definicoes_para_pagina():
     return {"v": v, "calendarios": cals, "ligas": [{"slug": s, "nome": n} for s, n in nomes_ligas.items()],
             "pc_ip": cfg.get("pc_host"), "token_gh": bool(cfg.get("github_token")),
             "versao": f"{VERSAO_NOME} · " + time.strftime("%d/%m/%Y", time.localtime(VERSAO)), "atual": atualizacao_para_pagina(),
-            "botoes_todos": [{"id": b, "nome": n} for b, n in BOTOES.items()]}
+            "botoes_todos": [{"id": b, "nome": n} for b, n in BOTOES.items()], "voz": voz_para_pagina(cfg)}
 
 
 def validar_equipas(lista):
@@ -1827,8 +2993,16 @@ def guardar_definicoes(d):
                 tempo_acordar.set()
             elif k == "lingua":
                 gravar_cfg("lingua", "en" if val == "en" else "pt")
-            elif k == "protecao_ecra":
-                gravar_cfg("protecao_ecra", bool(val))
+            elif k in ("protecao_ecra", "voz_falar", "voz_chamar"):
+                gravar_cfg(k, bool(val))
+            elif k == "voz_nome":
+                nome, erro = validar_nome(val)
+                if erro:
+                    return erro
+                gravar_cfg(k, nome)
+                log(f"Assistente: agora chama-se «{nome}»")
+            elif k == "voz_escolha":
+                gravar_cfg(k, str(val or "")[:120] or None)
             elif k == "botoes":
                 if not isinstance(val, list):
                     return "Lista de botões inválida."
@@ -1841,7 +3015,7 @@ def guardar_definicoes(d):
                 if val and not repo:
                     return "Escreve o repositório assim: utilizador/nome"
                 gravar_cfg("github_repo", repo)
-                atual.update(estado=None, erro=None, info=None, sha=None)
+                atual.update(estado=None, erro=None, info=None, sha=None, tag=None)
                 if repo:
                     atual_acordar.set()                # procura ja
             elif k == "futebol":
@@ -1861,11 +3035,11 @@ def guardar_definicoes(d):
 
 # ----------------------------------------------------------------- atualizacoes (pelo GitHub)
 # Quem instalou com "git clone" atualiza com git (fetch / pull). Quem copiou so o painel.py escreve nas Definicoes o
-# repositorio (utilizador/nome) e o painel compara o seu ficheiro com o do GitHub. Procura uma vez por dia, ou quando
+# repositorio (utilizador/nome) e o painel compara o seu ficheiro com o da ultima versao publicada (Releases). Procura uma vez por dia, ou quando
 # se pede; instala so quando se toca em Atualizar. Depois de instalar, o painel reinicia-se sozinho.
 GH_API_BASE = os.environ.get("PAINEL_GH_API_BASE", "https://api.github.com")
 GH_RAW = os.environ.get("PAINEL_GH_RAW", "https://raw.githubusercontent.com")
-atual = {"estado": None, "erro": None, "info": None, "t": 0.0, "sha": None}
+atual = {"estado": None, "erro": None, "info": None, "t": 0.0, "sha": None, "tag": None}
 atual_acordar = threading.Event()
 atual_lock = threading.Lock()
 
@@ -1904,6 +3078,18 @@ def blob_sha(dados):
     return hashlib.sha1(b"blob %d\0" % len(dados) + dados).hexdigest()
 
 
+def ultima_versao(repo):
+    """A versao publicada mais recente (separador Releases do GitHub): so se instala o que o autor publicou,
+    nunca um commit a meio do ramo principal."""
+    try:
+        r = pedir_gh(f"{GH_API_BASE}/repos/{repo}/releases/latest")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            raise RuntimeError("esse repositório ainda não publicou nenhuma versão (separador Releases)") from None
+        raise
+    return str(r.get("tag_name") or ""), r
+
+
 def procurar_atualizacao():
     cfg = load_cfg()
     modo = modo_atualizar(cfg)
@@ -1914,24 +3100,26 @@ def procurar_atualizacao():
     if modo != "ficheiro":
         return None, None, None
     repo = repo_cfg(cfg)
-    arvore = pedir_gh(f"{GH_API_BASE}/repos/{repo}/git/trees/HEAD")
+    tag, rel = ultima_versao(repo)
+    if not re.fullmatch(r"[\w.\-+]{1,60}", tag):
+        raise RuntimeError("a última versão publicada tem um nome estranho")
+    atual["tag"] = tag
+    arvore = pedir_gh(f"{GH_API_BASE}/repos/{repo}/git/trees/{tag}")
     sha = next((x.get("sha") for x in arvore.get("tree") or [] if x.get("path") == "painel.py"), None)
     if not sha:
-        raise RuntimeError("esse repositório não tem o painel.py")
+        raise RuntimeError("a última versão publicada não tem o painel.py")
     caminho = os.path.abspath(__file__)
     with open(caminho, "rb") as f:
         if blob_sha(f.read()) == sha:
             return False, None, sha
-    c = (pedir_gh(f"{GH_API_BASE}/repos/{repo}/commits?path=painel.py&per_page=1") or [{}])[0].get("commit") or {}
-    quando_c = ((c.get("committer") or {}).get("date") or "")
     try:
-        t = dt.datetime.fromisoformat(quando_c.replace("Z", "+00:00")).timestamp()
+        t = dt.datetime.fromisoformat(str(rel.get("published_at") or "").replace("Z", "+00:00")).timestamp()
     except ValueError:
         t = time.time()
     if t < os.stat(caminho).st_mtime:
-        return False, None, sha                       # o teu ficheiro e mais recente do que o do GitHub
+        return False, None, sha                       # o teu ficheiro e mais recente do que a versao publicada
     data = time.strftime("%d/%m/%Y", time.localtime(t))
-    return True, f"{data}|{(c.get('message') or '').splitlines()[0][:80] if c.get('message') else ''}", sha
+    return True, f"{data}|{str(rel.get('name') or tag)[:80]}", sha
 
 
 def verificar_atualizacao():
@@ -1954,7 +3142,11 @@ def instalar_atualizacao():
         if modo == "git":
             git("pull", "--ff-only")
         elif modo == "ficheiro":
-            dados = pedir_gh(f"{GH_RAW}/{repo_cfg(cfg)}/HEAD/painel.py", binario=True)
+            repo = repo_cfg(cfg)
+            tag = atual.get("tag") or ultima_versao(repo)[0]
+            if not re.fullmatch(r"[\w.\-+]{1,60}", tag):
+                raise RuntimeError("a última versão publicada tem um nome estranho")
+            dados = pedir_gh(f"{GH_RAW}/{repo}/{tag}/painel.py", binario=True)
             if atual.get("sha") and blob_sha(dados) != atual["sha"]:
                 raise RuntimeError("o ficheiro mudou entretanto; procura outra vez")
             compile(dados.decode("utf-8"), "painel.py", "exec")   # nunca instala um ficheiro estragado
@@ -2084,6 +3276,19 @@ cd {q(BASE)} || exit 1
 app = Flask(__name__)
 
 
+@app.before_request
+def so_o_meu_endereco():
+    """Quem pode falar com o painel. O cabecalho Host denuncia um site mau que aponte o seu endereco a este telemovel
+    (DNS rebinding). Os pedidos que mudam alguma coisa (POST) so valem vindos do proprio telemovel e da propria pagina
+    (o Origin de outro site e recusado); com "aberto_na_rede" os outros aparelhos so podem ver."""
+    if request.method == "POST":
+        origem = request.headers.get("Origin")
+        if request.remote_addr not in ("127.0.0.1", "::1") or (origem and urllib.parse.urlsplit(origem).netloc != request.host):
+            return jsonify({"ok": False, "erro": "só no próprio telemóvel"}), 403
+    if not load_cfg().get("aberto_na_rede") and urllib.parse.urlsplit("//" + request.host).hostname not in ("localhost", "127.0.0.1", "::1"):
+        return Response(status=403)
+
+
 @app.get("/")
 def pagina():
     return Response(PAGINA.replace("__VERSAO__", repr(VERSAO)).replace("__LINGUA__", json.dumps(lingua_cfg(load_cfg()))),
@@ -2173,6 +3378,7 @@ def api_tudo():
                     "futebol": futebol_para_pagina(cfg), "alarmes": alarmes_para_pagina(cfg),
                     "atualizacao": atual["estado"] == "nova", "botoes": botoes_cfg(cfg),
                     "lingua": lingua_cfg(cfg), "protecao": cfg.get("protecao_ecra", True) is not False,
+                    "voz": voz_para_pagina(cfg),
                     "pc": {"ligado": p["ligado"], "sem_rede": p["sem_rede"], "a_ligar": a_ligar(),
                            "visto": int(p["t"] * 1000) if p["t"] else None,
                            "desde": int(p["desde"] * 1000) if p["desde"] else None,
@@ -2258,8 +3464,6 @@ def api_atualizacao():
 
 @app.post("/api/atualizacao")
 def api_atualizacao_pedir():
-    if request.remote_addr not in ("127.0.0.1", "::1"):
-        return jsonify({"ok": False, "erro": "Só no próprio telemóvel."}), 403
     acao = (request.get_json(silent=True) or {}).get("acao")
     if atual["estado"] in ("a_procurar", "a_instalar"):
         pass                                           # ja esta a tratar disso
@@ -2278,10 +3482,203 @@ def api_definicoes():
 
 @app.post("/api/definicoes")
 def api_definicoes_gravar():
-    if request.remote_addr not in ("127.0.0.1", "::1"):     # so no proprio telemovel
-        return jsonify({"ok": False, "erro": "Só se pode mudar no próprio telemóvel."}), 403
     erro = guardar_definicoes(request.get_json(silent=True) or {})
     return jsonify({"ok": not erro, "erro": erro, **definicoes_para_pagina()})
+
+
+@app.post("/api/voz")
+def api_voz():
+    """Um pedido ao assistente (o texto que a pagina ouviu) -> resposta para mostrar e dizer."""
+    texto = str((request.get_json(silent=True) or {}).get("texto") or "")[:300]
+    try:
+        r = responder(texto)
+    except Exception as e:  # noqa: BLE001
+        log(f"Assistente: erro com «{texto}»: {e!r}")
+        r = {"texto": "Desculpa, houve um erro a tratar disso.", "fala": "Desculpa, houve um erro a tratar disso.",
+             "acao": None, "ouvi": texto}
+    log(f"Assistente: «{texto}» -> {r['texto']}")
+    return jsonify(r)
+
+
+_conversa = []                                       # ultimas perguntas ao Gemini (para "e amanha?")
+_pesquisa = {"ate": 0.0}                             # se a conta nao deixa pesquisar, so tenta outra vez no dia seguinte
+
+
+def perguntar_gemini(pergunta):
+    """Perguntas que as regras do painel nao sabem: o Gemini responde (com a pesquisa do Google, se a conta deixar)."""
+    cfg = load_cfg()
+    chave = cfg.get("voz_gemini_chave")
+    if not chave:
+        return None
+    agora = dt.datetime.now()
+    del _conversa[:-6]
+    if _conversa and time.time() - _conversa[-1][0] > 180:
+        _conversa.clear()                             # conversa velha: comeca de novo
+    sitio = (cfg.get("tempo") or {}).get("nome") or "Portugal"
+    sistema = (f"És o assistente de voz de um painel em casa, em {sitio}. Hoje é {nome_dia(agora.date())}, "
+               f"{agora.day} de {MESES[agora.month - 1]} de {agora.year}, {agora:%H:%M}. Responde em português de Portugal, "
+               "em uma a três frases curtas, porque a resposta vai ser dita em voz alta: sem listas, sem markdown, "
+               "sem links, números por extenso só quando for natural. Se não souberes, diz que não sabes.")
+    conteudo = [{"role": r, "parts": [{"text": x}]} for _, p, rsp in _conversa for r, x in (("user", p), ("model", rsp))]
+    conteudo.append({"role": "user", "parts": [{"text": pergunta}]})
+    corpo = {"system_instruction": {"parts": [{"text": sistema}]}, "contents": conteudo,
+             "generationConfig": {"temperature": 0.4, "maxOutputTokens": 400}}
+    modelo = cfg.get("voz_gemini_modelo") or next(iter(gemini_modelos(chave)[1]), None)
+    if not modelo:
+        log("Assistente: não consegui ver os modelos do Gemini (sem ligação ou chave inválida)")
+        return None
+    for pesquisar in ((True, False) if time.time() >= _pesquisa["ate"] else (False,)):
+        if pesquisar:
+            corpo["tools"] = [{"google_search": {}}]
+        else:
+            corpo.pop("tools", None)
+        t0 = time.time()
+        estado_h, r = api_pedido(GEMINI_URL, "POST", f"/v1beta/models/{modelo}:generateContent",
+                                 json.dumps(corpo).encode("utf-8"),
+                                 {"x-goog-api-key": chave, "Content-Type": "application/json"}, tempo=25)
+        if estado_h == 200:
+            partes = ((r.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+            txt = " ".join(x.get("text", "") for x in partes if not x.get("thought")).strip()
+            txt = re.sub(r"[*#_`]+", "", re.sub(r"\s*\[\d+(?:,\s*\d+)*\]", "", txt))   # sem markdown nem [1]
+            txt = " ".join(txt.split())
+            if txt:
+                log(f"Assistente: o Gemini respondeu{' (com pesquisa)' if pesquisar else ''} em {time.time() - t0:.1f} s")
+                _conversa.append((time.time(), pergunta, txt))
+                return txt
+        erro = str((r.get("error") or {}).get("message") or r)[:160] if isinstance(r, dict) else str(r)[:160]
+        if pesquisar:                                 # a conta gratuita pode nao deixar pesquisar: responde sem pesquisa
+            log(f"Assistente: a pesquisa do Google não deu ({estado_h}: {erro}); respondo sem ela")
+            _pesquisa["ate"] = time.time() + 6 * 3600
+            continue
+        log(f"Assistente: o Gemini não respondeu à pergunta ({estado_h}: {erro})")
+    return None
+
+
+def decidir_pedido(ouvi, chamado=False):
+    """O que se ouviu -> resposta: so chamou (falta o pedido), ignorar (era conversa) ou a resposta ao pedido.
+    chamado: a pagina ja confirmou que chamaram o assistente (depois do «Sim?»)."""
+    chamou, pedido = tirar_chamada(ouvi)
+    chamou = chamou or chamado
+    pedido = re.sub(r"^(?:sim|diz|diga)(?=[\s,.!?…]|$)[\s,.!?…]*", "", pedido, flags=re.IGNORECASE)   # o «Sim?» do painel, se ficou gravado
+    if not pedido:
+        return {"so_chamada": chamou, "ignorar": not chamou, "ouvi": ouvi}
+    r = responder(pedido)
+    # o que as regras nao sabem (ou so sabem do dia de hoje) vai ao Gemini
+    if r["texto"].startswith(("Desculpa, não percebi", "Hoje não há jogos")):
+        if not chamou and r["texto"].startswith("Desculpa"):   # nao chamaram e nao e um pedido: era conversa
+            return {"ignorar": True, "ouvi": ouvi}
+        try:
+            txt = perguntar_gemini(pedido)
+        except Exception as e:  # noqa: BLE001
+            log(f"Assistente: o Gemini não respondeu à pergunta: {e}")
+            txt = None
+        if txt:
+            r = {"texto": txt, "fala": para_falar(txt), "acao": None}
+    log(f"Assistente: «{pedido}» -> {r['texto']}")
+    r["ouvi"] = pedido
+    return r
+
+
+@app.post("/api/voz/ouvir")
+def api_voz_ouvir():
+    """A pagina manda a gravacao (WAV) do que se disse depois do nome; o Gemini percebe-a. Com ?so=texto devolve so o
+    texto (a pagina manda-o antes de a pessoa acabar de se calar, e pode deita-lo fora se ela voltar a falar)."""
+    wav = request.get_data(cache=False)
+    if not wav or len(wav) > 4_000_000 or wav[:4] != b"RIFF":
+        return jsonify({"erro": "gravação inválida"}), 400
+    t0 = time.time()
+    try:
+        ouvi = transcrever(wav)
+    except Exception as e:  # noqa: BLE001
+        log(f"Assistente: a transcrição falhou: {e}")
+        return jsonify({"erro": msg_erro(e, "")})
+    log(f"Assistente: o Gemini ouviu «{ouvi}» em {time.time() - t0:.1f} s "
+        f"({(len(wav) - 44) / 32000:.1f} s de som)")
+    if request.args.get("so") == "texto":
+        return jsonify({"ouvi": ouvi})
+    return jsonify(decidir_pedido(ouvi))
+
+
+@app.post("/api/voz/pedido")
+def api_voz_pedido():
+    d = request.get_json(silent=True) or {}
+    return jsonify(decidir_pedido(str(d.get("ouvi") or "")[:500], bool(d.get("chamado"))))
+
+
+@app.post("/api/voz/aquecer")
+def api_voz_aquecer():
+    """Chamaram o assistente: abre ja a ligacao a Google, enquanto a pessoa diz o pedido."""
+    cfg = load_cfg()
+    if cfg.get("voz_gemini_chave"):
+        threading.Thread(target=aquecer_api, args=(GEMINI_URL,), daemon=True).start()
+    return jsonify({"ok": True})
+
+
+@app.post("/api/voz/registo")
+def api_voz_registo():
+    """O que a pagina fez ao ouvir (vai para o painel.log, para se perceber um problema)."""
+    for linha in ((request.get_json(silent=True) or {}).get("linhas") or [])[:20]:
+        log("Assistente (página): " + str(linha)[:200])
+    return jsonify({"ok": True})
+
+
+_tts = {"p": None}
+_tts_lock = threading.Lock()
+
+
+def falar_termux(texto):
+    """Fala pelo Termux:API. O termux-tts-speak fica aberto (le uma frase por linha): assim o motor de voz ja esta
+    pronto e a resposta comeca logo, em vez de esperar 1-3 s a arrancar de cada vez."""
+    prog = shutil.which("termux-tts-speak")
+    linha = " ".join(str(texto or "").split())[:500]
+    if not prog or not linha:
+        return False
+    cfg = load_cfg()
+    args = [prog, "-l", "pt", "-n", "PT", "-r", f"{num(cfg, 'voz_velocidade') / 100:g}", "-p", f"{num(cfg, 'voz_tom') / 100:g}"]
+    with _tts_lock:
+        for _ in range(2):
+            p = _tts["p"]
+            if p is not None and p.poll() is None and _tts.get("args") != args:   # mudou a velocidade ou o tom
+                try:
+                    p.stdin.close()
+                except OSError:
+                    pass
+                p = None
+            if p is None or p.poll() is not None:
+                try:
+                    _tts["args"] = args
+                    p = _tts["p"] = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                     text=True, encoding="utf-8")
+                except OSError:
+                    return False
+            try:
+                p.stdin.write(linha + "\n")
+                p.stdin.flush()
+                return True
+            except (OSError, ValueError):
+                try:
+                    p.kill()
+                except OSError:
+                    pass
+                _tts["p"] = None
+    return False
+
+
+@app.post("/api/voz/falar")
+def api_voz_falar():
+    """A pagina nao pode falar antes de alguem lhe tocar (regra do Chrome): fala o Termux (Termux:API), se houver."""
+    return jsonify({"ok": falar_termux(str((request.get_json(silent=True) or {}).get("texto") or ""))})
+
+
+@app.get("/voz/<nome>")
+def voz_ficheiro(nome):
+    """O reconhecedor e o modelo para ouvir a palavra de chamada (ficam guardados no navegador depois da 1.a vez)."""
+    caminho = {"vosk.js": VOZ_JS, "modelo-pt.tar.gz": VOZ_MODELO}.get(nome)
+    if not caminho or not os.path.isfile(caminho):
+        return Response(status=404)
+    return send_file(caminho, mimetype="application/javascript" if nome.endswith(".js") else "application/octet-stream",
+                     conditional=True, max_age=30 * 86400)
 
 
 _ultimo_pedido = [0.0]
@@ -2354,7 +3751,7 @@ button:disabled{opacity:.3;cursor:default}
 .at:active{transform:scale(.92)}
 
 /* Agenda: lista compacta (jogo do dia em cima, depois os proximos eventos) */
-.agenda{flex:1 1 auto;min-height:0;margin-top:12px;display:flex;flex-direction:column;gap:3px;overflow:hidden}
+.agenda{flex:1 1 auto;min-height:0;margin-top:12px;display:flex;flex-direction:column;gap:4px;overflow:hidden}
 .evs{display:contents}
 .it{flex:none;background:var(--c2);border-radius:6px}
 .it.pri{border-top-left-radius:22px;border-top-right-radius:22px}
@@ -2362,15 +3759,15 @@ button:disabled{opacity:.3;cursor:default}
 .ev{display:flex;align-items:center;padding:8px 14px 8px 13px;cursor:pointer}
 .ev .cor{width:4px;height:32px;border-radius:2px;margin-right:12px;flex:none}
 .ev .tx{flex:1;min-width:0}
-.ev b{display:block;font-size:16.5px;font-weight:500;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ev b{display:block;font-size:16px;font-weight:500;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ev small{display:block;font-size:13px;line-height:1.3;color:var(--onv);margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.fx{flex:none;margin-left:10px;font-size:12.5px;font-weight:600;line-height:1;color:var(--onpric);background:var(--azc);
-    border-radius:12px;padding:6px 9px;white-space:nowrap}
+.fx{flex:none;margin-left:10px;font-size:13px;font-weight:600;line-height:1;color:var(--onpric);background:var(--azc);
+    border-radius:12px;padding:6px 8px;white-space:nowrap}
 .ev.agora{background:var(--azc)}.ev.agora .fx{background:var(--pri);color:var(--onpri)}
 .ev.passou{opacity:.5}
 .aperta .ev small{display:none}.aperta .ev .cor{height:20px}
 .agenda.rola{overflow-y:auto;scrollbar-width:none}.agenda.rola::-webkit-scrollbar{display:none}
-.pcl{display:flex;align-items:center;padding:9px 10px 9px 12px}
+.pcl{display:flex;align-items:center;padding:8px 10px 8px 12px}
 .pcl .pci{width:44px;height:44px;border-radius:22px;margin-right:12px}
 .pcl .tx{flex:1;min-width:0}
 .pcl .tx b{display:block;font-size:17px;font-weight:500;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -2380,17 +3777,17 @@ button:disabled{opacity:.3;cursor:default}
 /* previsao dos proximos 7 dias (toca no tempo) */
 .prev{display:flex;align-items:center;justify-content:space-between;padding:8px 10px}
 .pd{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;text-align:center}
-.pdd{font-size:12.5px;font-weight:600;color:var(--onv)}.pd.hj .pdd{color:var(--pri)}
-.pd svg{width:30px;height:30px;margin:4px 0 3px}
+.pdd{font-size:13px;font-weight:600;color:var(--onv)}.pd.hj .pdd{color:var(--pri)}
+.pd svg{width:30px;height:30px;margin:4px 0 4px}
 .pd b{font-size:16px;font-weight:600;font-feature-settings:"tnum"}
 .pd small{font-size:13px;color:var(--onv);font-feature-settings:"tnum"}
-.pch{font-size:11.5px;font-weight:600;color:#8AB4F8;height:14px;margin-top:1px}
+.pch{font-size:12px;font-weight:600;color:#8AB4F8;height:14px;margin-top:1px}
 .pd{cursor:pointer}.pd.passou{opacity:.4}
 .prev.horas{flex-direction:column;align-items:stretch;justify-content:center;cursor:pointer}
-.phc{display:flex;align-items:baseline;justify-content:space-between;padding:0 6px 3px;white-space:nowrap}
+.phc{display:flex;align-items:baseline;justify-content:space-between;padding:0 6px 4px;white-space:nowrap}
 .phc b{font-size:13px;font-weight:600;color:var(--pri)}.phc span{font-size:12px;color:var(--onv)}
 .phl{display:flex}
-@media (min-height:321px){body:not(.comjogo) .horas.rod{padding-top:5px;padding-bottom:4px}body:not(.comjogo) .horas.rod .pd svg{width:26px;height:26px;margin:1px 0 0}}
+@media (min-height:321px){body:not(.comjogo) .horas.rod{padding-top:4px;padding-bottom:4px}body:not(.comjogo) .horas.rod .pd svg{width:26px;height:26px;margin:1px 0 0}}
 .phr{font-size:12px;line-height:15px;color:var(--onv);text-align:center;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .comjogo .phr{display:none}
 .seg{display:flex;flex:none}
@@ -2398,11 +3795,11 @@ button:disabled{opacity:.3;cursor:default}
 .seg button:first-child{border-radius:17px 0 0 17px}.seg button:last-child{border-radius:0 17px 17px 0;margin-left:2px}
 .seg button.on{background:var(--pri);color:var(--onpri)}
 body:not(.comjogo) .prev{flex:1 1 auto}
-.comjogo .prev{padding:5px 6px}   /* com jogo: o dia por cima e o icone ao lado da maxima */
+.comjogo .prev{padding:4px 6px}   /* com jogo: o dia por cima e o icone ao lado da maxima */
 .comjogo .pd{display:grid;grid-template-columns:auto auto;justify-content:center;align-items:center;column-gap:1px}
-.comjogo .pdd{grid-column:1/3;font-size:11.5px}.comjogo .pd svg{width:19px;height:19px;margin:1px 0 0}
+.comjogo .pdd{grid-column:1/3;font-size:12px}.comjogo .pd svg{width:19px;height:19px;margin:1px 0 0}
 .comjogo .pd b{font-size:13px}.comjogo .pd small,.comjogo .pch{display:none}
-.comjogo .phc{padding-bottom:1px}.comjogo .phc b{font-size:11.5px}.comjogo .phc span{font-size:11px}
+.comjogo .phc{padding-bottom:1px}.comjogo .phc b{font-size:12px}.comjogo .phc span{font-size:11px}
 
 /* sem jogo, o cartao do PC ocupa o espaco todo dos eventos */
 body:not(.comjogo) .pcl{flex:1 1 auto;padding:12px 16px 12px 18px}
@@ -2412,8 +3809,8 @@ body:not(.comjogo) .pcl .tx b{font-size:20px}body:not(.comjogo) .pcl .tx small{f
 body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font-size:16px;margin-left:14px}
 .msg{padding:11px 16px 12px}
 .msg b{display:block;font-size:16px;font-weight:500}
-.qmsg{font-size:13px;line-height:1.45;margin-top:3px;color:var(--onv)}
-.qmsg code{display:inline-block;background:rgba(255,255,255,.08);border-radius:8px;padding:3px 8px;margin-top:4px;font:12px "Roboto Mono",monospace;color:var(--on)}
+.qmsg{font-size:13px;line-height:1.45;margin-top:4px;color:var(--onv)}
+.qmsg code{display:inline-block;background:rgba(255,255,255,.08);border-radius:8px;padding:4px 8px;margin-top:4px;font:12px "Roboto Mono",monospace;color:var(--on)}
 .msg.erro{background:var(--errc)}.msg.erro b,.msg.erro .qmsg{color:var(--onerrc)}
 
 /* Jogo do dia (FC Porto / Selecao) */
@@ -2423,10 +3820,10 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 .je.c{text-align:right}.je.nos{color:var(--on);font-weight:600}
 .js{font-size:22px;font-weight:700;line-height:1.1;font-feature-settings:"tnum";white-space:nowrap}
 .js.hora{font-size:19px;font-weight:600}
-.jsub{display:flex;align-items:center;justify-content:center;font-size:12.5px;color:var(--onv);margin-top:2px;white-space:nowrap;overflow:hidden}
+.jsub{display:flex;align-items:center;justify-content:center;font-size:13px;color:var(--onv);margin-top:2px;white-space:nowrap;overflow:hidden}
 .jvivo{width:7px;height:7px;border-radius:50%;background:var(--vivo);margin-right:6px;flex:none}
 .jvivo+b{color:var(--on);font-weight:600}
-.jgolo{background:var(--onpric);color:var(--pric);border-radius:7px;padding:0 6px;margin-right:6px;font-weight:700;font-size:11.5px}
+.jgolo{background:var(--onpric);color:var(--pric);border-radius:7px;padding:0 6px;margin-right:6px;font-weight:700;font-size:12px}
 .jogo.golo{background:var(--pric)}.jogo.golo .je,.jogo.golo .jsub,.jogo.golo .jsub b{color:var(--onpric)}
 
 .xb{width:34px;height:34px;border-radius:17px;background:var(--c3);display:flex;align-items:center;justify-content:center;flex:none}
@@ -2442,7 +3839,7 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 #mtit b{font-weight:500}#mtit span{font-weight:400;color:var(--onv);margin-left:6px}
 .aviso{width:28px;height:28px;display:flex;align-items:center;justify-content:center;flex:none}
 .aviso:empty{display:none}.aviso svg{fill:var(--warn)}
-.nb{width:34px;height:34px;border-radius:17px;background:var(--c3);display:flex;align-items:center;justify-content:center;flex:none;margin-left:5px}
+.nb{width:34px;height:34px;border-radius:17px;background:var(--c3);display:flex;align-items:center;justify-content:center;flex:none;margin-left:4px}
 .nb svg{fill:var(--on)}
 .nb.lv{background:none;width:30px;margin-left:2px;position:relative}.nb.lv svg{fill:var(--onv)}
 #bdef.novo::after{content:"";position:absolute;top:3px;right:2px;width:8px;height:8px;border-radius:4px;background:var(--pri)}   /* ha versao nova */
@@ -2474,7 +3871,7 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 .pci.anda svg{fill:var(--onpric)}
 @-webkit-keyframes pulsa{50%{opacity:.45}}@keyframes pulsa{50%{opacity:.45}}
 .pce{font-size:24px;font-weight:500;margin-top:14px}
-.pcs{font-size:14px;color:var(--onv);margin-top:3px}
+.pcs{font-size:14px;color:var(--onv);margin-top:4px}
 .pc .qmsg{max-width:290px;margin-top:10px}
 .ligar{flex:none;display:flex;align-items:center;height:48px;padding:0 24px 0 18px;border-radius:24px;background:var(--pri);margin-top:16px;
        color:var(--onpri);font-size:16px;font-weight:600;transition:transform .1s}
@@ -2483,24 +3880,24 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 /* GitHub: colunas = semanas, linhas = dias (segunda em cima) */
 .ghw{flex:1;min-height:0;display:flex;flex-direction:column;justify-content:center}
 .ghc{margin:0 auto}
-.ghm{position:relative;height:17px;font-size:11.5px;color:var(--onv)}
+.ghm{position:relative;height:17px;font-size:12px;color:var(--onv)}
 .ghm span{position:absolute;top:0;white-space:nowrap}
-.ghg{display:grid;grid-auto-flow:column;gap:3px;justify-content:start}
+.ghg{display:grid;grid-auto-flow:column;gap:4px;justify-content:start}
 .ghg i{border-radius:3px;background:var(--c3)}
 .ghg .l1{background:#0F3563}.ghg .l2{background:#1E5BB5}.ghg .l3{background:#4C8DF6}.ghg .l4{background:#A8C7FA}
 .ghg .vz{background:transparent}.ghg .hj{box-shadow:0 0 0 1.5px var(--on)}
 .ghst{display:flex;margin-top:14px}
-.ghst div{flex:1;min-width:0;background:var(--c3);border-radius:16px;padding:8px 12px 9px;margin-right:6px}
+.ghst div{flex:1;min-width:0;background:var(--c3);border-radius:16px;padding:8px 12px 8px;margin-right:6px}
 .ghst div:last-child{margin-right:0}
 .ghst b{display:block;font-size:20px;font-weight:600;font-feature-settings:"tnum"}
-.ghst small{display:block;font-size:11.5px;color:var(--onv);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ghst small{display:block;font-size:12px;color:var(--onv);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* Despertadores: lista com interruptores, e o editor (hora + dias) */
 .vbt{width:34px;height:34px;border-radius:17px;background:var(--pri);display:flex;align-items:center;justify-content:center;flex:none;margin-right:6px}
 .vbt svg{fill:var(--onpri)}
-.alista{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:3px;overflow-y:auto;scrollbar-width:none;margin-top:4px}
+.alista{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:4px;overflow-y:auto;scrollbar-width:none;margin-top:4px}
 .alista::-webkit-scrollbar{display:none}
-.al{flex:none;display:flex;align-items:center;padding:7px 10px 7px 18px;background:var(--c3);border-radius:6px;cursor:pointer}
+.al{flex:none;display:flex;align-items:center;padding:8px 10px 8px 18px;background:var(--c3);border-radius:6px;cursor:pointer}
 .al.pri{border-top-left-radius:20px;border-top-right-radius:20px}.al.ult{border-bottom-left-radius:20px;border-bottom-right-radius:20px}
 .alh{flex:1;min-width:0}
 .alh b{display:block;font-size:30px;font-weight:500;line-height:1.12;font-feature-settings:"tnum"}
@@ -2508,7 +3905,7 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 .al.off .alh b{color:var(--onv)}
 .al.son{background:var(--azc);cursor:default}.al.son .alh b{font-size:17px;color:var(--onpric)}
 .sw{width:52px;height:32px;border-radius:16px;background:var(--c4);border:2px solid var(--out);position:relative;flex:none;transition:background .15s,border-color .15s}
-.sw i{position:absolute;left:6px;top:6px;width:16px;height:16px;border-radius:50%;background:var(--out);transition:all .15s}
+.sw i{position:absolute;left:6px;top:6px;width:16px;height:16px;border-radius:50%;background:var(--out);transition:left .15s,top .15s,width .15s,height .15s,background .15s}
 .sw.on{background:var(--pri);border-color:var(--pri)}.sw.on i{left:22px;top:2px;width:24px;height:24px;background:var(--onpri)}
 .btxt{height:38px;padding:0 16px;border-radius:19px;color:var(--pri);font-size:15px;font-weight:600;flex:none}
 .bfil{height:40px;padding:0 24px;border-radius:20px;background:var(--pri);color:var(--onpri);font-size:15px;font-weight:600;flex:none}
@@ -2521,7 +3918,7 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 .dp{font-size:46px;color:var(--onv);margin:0 10px 4px}
 .afalta{font-size:13px;color:var(--onv);margin-top:6px;white-space:nowrap}
 .dias{display:flex;margin-top:12px}
-.dia{width:34px;height:34px;border-radius:17px;background:var(--c3);margin:0 3px;font-size:14px;font-weight:600;color:var(--onv)}
+.dia{width:34px;height:34px;border-radius:17px;background:var(--c3);margin:0 4px;font-size:14px;font-weight:600;color:var(--onv)}
 .dia.on{background:var(--pri);color:var(--onpri)}
 .acoes{display:flex;align-items:center;justify-content:flex-end;align-self:stretch;margin-top:14px}
 .acoes .btxt{margin-right:auto}
@@ -2529,16 +3926,16 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 /* Definicoes: grupos de linhas, como nas definicoes do Pixel */
 .defs{flex:1 1 auto;min-height:0;overflow-y:auto;scrollbar-width:none;padding-bottom:4px}
 .defs::-webkit-scrollbar{display:none}
-.dsec{font-size:13px;font-weight:600;color:var(--pri);margin:16px 0 7px 8px}
+.dsec{font-size:13px;font-weight:600;color:var(--pri);margin:16px 0 8px 8px}
 .dsec:first-child{margin-top:4px}
-.dg{display:flex;flex-direction:column;gap:3px}
-.dr{display:flex;align-items:center;min-height:54px;padding:7px 8px 7px 16px;background:var(--c3);border-radius:6px}
+.dg{display:flex;flex-direction:column;gap:4px}
+.dr{display:flex;align-items:center;min-height:54px;padding:8px 8px 8px 16px;background:var(--c3);border-radius:6px}
 .dg .dr:first-child{border-top-left-radius:18px;border-top-right-radius:18px}
 .dg .dr:last-child{border-bottom-left-radius:18px;border-bottom-right-radius:18px}
 .dr.lk{cursor:pointer}
 .dtx{flex:1;min-width:0;margin-right:10px}
 .dtx b{display:block;font-size:15px;font-weight:500;line-height:1.25}
-.dtx small{display:block;font-size:12.5px;line-height:1.3;color:var(--onv);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
+.dtx small{display:block;font-size:13px;line-height:1.3;color:var(--onv);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
 .dtx code{font:11.5px "Roboto Mono",monospace;color:var(--on)}
 .stp{display:flex;align-items:center;flex:none}
 .stp button{width:34px;height:34px;border-radius:17px;background:var(--c4);display:flex;align-items:center;justify-content:center;touch-action:none}
@@ -2550,7 +3947,7 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 .dmais{display:flex;align-items:center;color:var(--pri);font-weight:600;font-size:15px}
 .dmais svg{fill:var(--pri);margin-right:8px}
 .chips{display:flex;flex-wrap:wrap;margin:-3px}
-.chip{height:32px;padding:0 12px;margin:3px;border-radius:10px;border:1px solid var(--out);font-size:13.5px;color:var(--onv)}
+.chip{height:32px;padding:0 12px;margin:4px;border-radius:10px;border:1px solid var(--out);font-size:14px;color:var(--onv)}
 .chip.on{background:var(--secc);border-color:var(--secc);color:var(--onsecc)}
 .vl.erro{color:var(--err,#FFB4AB)}
 .bton{height:36px;padding:0 16px;border-radius:18px;background:var(--c4);color:var(--on);font-size:14px;font-weight:600;flex:none;display:flex;align-items:center}
@@ -2572,36 +3969,68 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
 .tq-b button{height:56px;min-width:150px;padding:0 26px;border-radius:28px;font-size:18px;font-weight:600;margin:0 8px}
 .tq-adiar{background:var(--c3)}.tq-parar{background:var(--pri);color:var(--onpri)}
 
+/* Assistente de voz: so um icone pequeno no cabecalho da direita, a seguir ao titulo (a resposta e falada) */
+.assist{position:fixed;left:50%;bottom:12px;z-index:15;margin-left:-19px}
+.as-ic{position:relative;width:38px;height:38px;border-radius:50%;background:var(--pri);
+       display:flex;align-items:center;justify-content:center}
+.as-ic svg{fill:var(--onpri)}
+.assist.ouvir .as-ic{-webkit-animation:onda 1.3s ease-out infinite;animation:onda 1.3s ease-out infinite}
+@-webkit-keyframes onda{0%{box-shadow:0 0 0 0 rgba(168,199,250,.55)}100%{box-shadow:0 0 0 14px rgba(168,199,250,0)}}
+@keyframes onda{0%{box-shadow:0 0 0 0 rgba(168,199,250,.55)}100%{box-shadow:0 0 0 14px rgba(168,199,250,0)}}
+.assist.pensar .as-ic svg{-webkit-animation:pulsa 1s ease-in-out infinite;animation:pulsa 1s ease-in-out infinite}
+.assist.pensar .as-ic:after{content:'';position:absolute;top:-8px;left:-8px;right:-8px;bottom:-8px;border-radius:50%;
+  border:3px solid transparent;border-top-color:var(--pri);-webkit-animation:roda .9s linear infinite;animation:roda .9s linear infinite}
+@-webkit-keyframes roda{to{-webkit-transform:rotate(360deg)}}@keyframes roda{to{transform:rotate(360deg)}}
+.as-on{display:none;align-items:center;height:20px}
+.as-on i{width:4px;height:100%;margin:0 2px;border-radius:2px;background:var(--onpri);
+  -webkit-animation:barra .9s ease-in-out infinite;animation:barra .9s ease-in-out infinite}
+.as-on i:nth-child(2){-webkit-animation-delay:-.45s;animation-delay:-.45s}.as-on i:nth-child(3){-webkit-animation-delay:-.2s;animation-delay:-.2s}
+.as-on i:nth-child(4){-webkit-animation-delay:-.65s;animation-delay:-.65s}
+@-webkit-keyframes barra{0%,100%{-webkit-transform:scaleY(.3)}50%{-webkit-transform:scaleY(1)}}
+@keyframes barra{0%,100%{transform:scaleY(.3)}50%{transform:scaleY(1)}}
+.assist.falar .as-ic svg{display:none}.assist.falar .as-on{display:flex}
+.assist.erro .as-ic{background:var(--errc)}.assist.erro .as-ic svg{fill:var(--onerrc)}
+.assist.espera .as-ic{background:var(--c3)}.assist.espera .as-ic svg{fill:var(--onv);-webkit-animation:pulsa 2.4s ease-in-out infinite;animation:pulsa 2.4s ease-in-out infinite}
+/* so se o telemovel nao conseguir falar: a resposta aparece escrita por cima do icone */
+.as-tx{display:none}
+.assist.txt .as-tx{display:block;position:fixed;left:16px;right:16px;bottom:14px;padding:12px 18px;background:var(--c3);
+  border-radius:24px;box-shadow:0 8px 28px rgba(0,0,0,.65)}
+.as-q{font-size:14px;line-height:1.3;color:var(--onv);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.as-q:empty{display:none}
+.as-r{font-size:19px;font-weight:500;line-height:1.3;margin-top:2px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
+
 /* ---------- Modo descanso (painel sem ligacao): so a hora e o dia ---------- */
 .descanso #app{grid-template-columns:1fr}
-.descanso .palco,.descanso .agenda,.descanso .atalhos,.descanso .clima{display:none!important}
+.descanso .palco,.descanso .agenda,.descanso .atalhos,.descanso .clima,.descanso .assist{display:none!important}
 .descanso .topo{display:flex!important}
 .descanso .esq{justify-content:center;align-items:center}
 .descanso .lado{flex:none;justify-content:center;margin-left:30px}
 .descanso #dsem{font-size:34px}.descanso #ddia{font-size:24px;margin-top:6px}
 
 @media (max-height:320px){
-  .lado{margin-left:14px;padding-top:2px}.tempo{font-size:21px}.tempo svg{width:26px;height:26px}.clima{margin-top:7px}.prox{font-size:14.5px}
-  #dsem{font-size:19px}#ddia{font-size:14.5px}.at{height:34px;width:42px}.at img{width:22px;height:22px}
-  .vbt{width:30px;height:30px}.alh b{font-size:24px}.al{padding:5px 10px 5px 16px}
-  .st{height:24px}.num{font-size:44px}.dp{font-size:36px}.afalta{margin-top:3px}.dias{margin-top:8px}.dia{width:30px;height:30px}
+  .lado{margin-left:14px;padding-top:2px}.tempo{font-size:21px}.tempo svg{width:26px;height:26px}.clima{margin-top:8px}.prox{font-size:15px}
+  #dsem{font-size:19px}#ddia{font-size:15px}.at{height:34px;width:42px}.at img{width:22px;height:22px}
+  .vbt{width:30px;height:30px}.alh b{font-size:24px}.al{padding:4px 10px 4px 16px}
+  .st{height:24px}.num{font-size:44px}.dp{font-size:36px}.afalta{margin-top:4px}.dias{margin-top:8px}.dia{width:30px;height:30px}
   .acoes{margin-top:8px}.bfil{height:36px}.btxt{height:34px}
-  .dr{min-height:48px;padding:5px 8px 5px 14px}.stp button{width:30px;height:30px}.din{height:34px}
+  .dr{min-height:48px;padding:4px 8px 4px 14px}.stp button{width:30px;height:30px}.din{height:34px}
   .tq-ic{width:56px;height:56px}.tq-h{font-size:66px;margin-top:10px}.tq-b{margin-top:18px}.tq-b button{height:48px}
-  .agenda{margin-top:9px}
-  .ev{padding:5px 12px 5px 12px}.ev b{font-size:15px}.ev small{font-size:12px}.ev .cor{height:28px}.fx{font-size:11.5px;padding:5px 8px}
-  .msg{padding:8px 14px 9px}
-  .pd svg{width:22px;height:22px;margin:2px 0 1px}.pd b{font-size:14px}.pd small{font-size:12px}.pch{font-size:10.5px;height:12px;margin-top:0}
-  .pdd{font-size:11.5px}body:not(.comjogo) .prev{padding:4px 8px}
+  .agenda{margin-top:8px}
+  .ev{padding:4px 12px 4px 12px}.ev b{font-size:15px}.ev small{font-size:12px}.ev .cor{height:28px}.fx{font-size:12px;padding:4px 8px}
+  .msg{padding:8px 14px 8px}
+  .pd svg{width:22px;height:22px;margin:2px 0 1px}.pd b{font-size:14px}.pd small{font-size:12px}.pch{font-size:11px;height:12px;margin-top:0}
+  .pdd{font-size:12px}body:not(.comjogo) .prev{padding:4px 8px}
   .phc{padding-bottom:0}.phc b{font-size:12px}.phc span{font-size:11px}.comjogo .phc{display:none}.phr{display:none}
-  .pcl{padding:5px 8px 5px 10px}.pcl .pci{width:36px;height:36px;margin-right:10px}.pcl .tx b{font-size:15px}.pcl .tx small{font-size:12px}
+  .pcl{padding:4px 8px 4px 10px}.pcl .pci{width:36px;height:36px;margin-right:10px}.pcl .tx b{font-size:15px}.pcl .tx small{font-size:12px}
   .pcl .bton{height:32px;padding:0 12px}
   body:not(.comjogo) .pcl .pci{width:48px;height:48px}body:not(.comjogo) .pcl .tx b{font-size:18px}body:not(.comjogo) .pcl .bton{height:40px}
-  .jogo{padding:5px 12px 6px}.je{font-size:14.5px}.js{font-size:19px}.js.hora{font-size:16.5px}.jsub{font-size:11.5px;margin-top:1px}
-  .n{width:28px;height:28px;line-height:28px;font-size:13.5px}.pts{height:4px}.pts i{width:4px;height:4px}
+  .jogo{padding:4px 12px 6px}.je{font-size:15px}.js{font-size:19px}.js.hora{font-size:16px}.jsub{font-size:12px;margin-top:1px}
+  .n{width:28px;height:28px;line-height:28px;font-size:14px}.pts{height:4px}.pts i{width:4px;height:4px}
   .mcab,.vcab{height:36px}.nb,.xb{width:30px;height:30px}
   .pci{width:58px;height:58px}.pce{font-size:20px;margin-top:10px}.ligar{height:42px;margin-top:12px}
-  .ghst{margin-top:10px}.ghst div{padding:6px 10px 7px}.ghst b{font-size:17px}
+  .ghst{margin-top:10px}.ghst div{padding:6px 10px 8px}.ghst b{font-size:17px}
+  .assist{margin-left:-16px}.as-ic{width:32px;height:32px}.as-ic svg{width:20px;height:20px}.as-on{height:16px}.as-on i{width:3px}
+  .assist.txt .as-tx{padding:8px 16px}.as-r{font-size:17px;-webkit-line-clamp:2}
 }
 @media (orientation:portrait){
   body{overflow:auto}
@@ -2642,6 +4071,9 @@ body:not(.comjogo) .pcl .bton{height:46px;padding:0 20px;border-radius:23px;font
   <div class="tq-ic"><svg width="38" height="38" viewBox="0 0 24 24"><path d="M22 5.72 17.4 1.86l-1.29 1.53 4.6 3.86L22 5.72zM7.88 3.39 6.6 1.86 2 5.71l1.29 1.53 4.59-3.85zM12.5 8H11v6l4.75 2.85.75-1.23-4-2.37V8zM12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9a9 9 0 0 0 0-18zm0 16c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z"/></svg></div>
   <div id="tqh" class="tq-h">--:--</div><div id="tqs" class="tq-s">Despertador</div>
   <div class="tq-b"><button id="tqa" class="tq-adiar">Adiar</button><button id="tqp" class="tq-parar">Parar</button></div>
+</div>
+<div id="assist" class="assist v" role="status" aria-live="polite"><div class="as-ic"><svg width="26" height="26" viewBox="0 0 24 24"><path d="M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"/></svg><span class="as-on"><i></i><i></i><i></i><i></i></span></div>
+  <div class="as-tx"><div id="asq" class="as-q"></div><div id="asr" class="as-r"></div></div>
 </div>
 
 <script>
@@ -2700,7 +4132,25 @@ var EN={'Hoje':'Today','Amanhã':'Tomorrow','Ontem':'Yesterday','a começar':'st
  'Não consegui guardar':'Couldn’t save','Atualizado':'Refreshed','o_teu_utilizador':'your_username','Língua':'Language',
  'Proteção do ecrã':'Screen protection','Mexe tudo 1 ou 2 píxeis de vez em quando':'Shifts everything 1–2 pixels now and then',
  'No Termux: <code>python painel.py ':'In Termux: <code>python painel.py ','Sem ligação ao Google: ':'No connection to Google: ',
- 'Nascer e pôr do sol':'Sunrise and sunset','Adiado · toca às ':'Snoozed · rings at ','Vento até ':'Wind up to ','Sol ':'Sun ','Vento ':'Wind ',
+ 'Nascer e pôr do sol':'Sunrise and sunset','A ouvir…':'Listening…','A ouvir (sem internet)…':'Listening (offline)…',
+ 'Este navegador não reconhece voz.':'This browser can\'t recognise speech.','Sem internet para perceber o pedido.':'No internet to understand the request.',
+ 'O microfone não está autorizado: no Chrome, toca no cadeado ao lado do endereço e permite o microfone.':'The microphone is not allowed: in Chrome, tap the lock next to the address and allow the microphone.',
+ 'Não consegui ouvir':'Couldn\'t listen','Não ouvi nada.':'I didn\'t hear anything.',
+ 'Diz o pedido…':'Say your request…','A perceber…':'Understanding…','Não ouvi o pedido.':'I didn\'t hear the request.',
+ 'Não consegui perceber: ':'Couldn\'t understand: ','Para perceber melhor, no Termux: ':'To understand better, in Termux: ',
+ 'Não ouvi nada: o microfone não está a dar som.':'I didn\'t hear anything: the microphone is giving no sound.',
+ 'Não percebi. Fala um pouco mais perto e devagar.':'I didn\'t understand. Speak a little closer and slower.',
+ 'Não ouvi nada. A partir de agora uso o reconhecimento do telemóvel: diz «{n}» outra vez.':'I didn\'t hear anything. From now on I\'ll use the phone\'s own recogniser: say «{n}» again.','Não consegui ligar o microfone.':'Couldn\'t turn on the microphone.',
+ 'Falta instalar, no Termux: ':'Not installed yet. In Termux: ','Desligado: o microfone não está a ouvir.':'Off: the microphone is not listening.','A preparar… (da primeira vez demora um pouco)':'Getting ready… (the first time takes a while)',
+ 'A ouvir. Diz «{n}» e faz o pedido.':'Listening. Say «{n}» and make your request (in Portuguese).',
+ 'A palavra para o chamar':'The word that wakes it up','Voz':'Voice','Ouvir':'Listen','Mudar':'Change',
+ 'Velocidade':'Speed','Tom':'Pitch','Normal':'Normal','Mais grave ou mais agudo':'Lower or higher',
+ 'Para outras vozes: Definições do Android → Saída de texto para voz':'For other voices: Android Settings → Text-to-speech output',
+ 'Voz do Android':'Android voice','Chamo-me {n}. É assim que eu falo.':'Chamo-me {n}. É assim que eu falo.','Toca no ecrã uma vez para eu começar a ouvir.':'Tap the screen once so I can start listening.',
+ 'Não está a funcionar: ':'Not working: ','A começar…':'Starting…','não consegui carregar o reconhecedor':'couldn\'t load the recogniser',
+ 'o modelo demorou demasiado a carregar':'the model took too long to load','o modelo não carregou':'the model didn\'t load',
+ 'este navegador não deixa usar o microfone':'this browser doesn\'t allow the microphone','sem autorização para usar o microfone':'no permission to use the microphone',
+ 'Assistente':'Assistant','Assistente de voz':'Voice assistant','Vento até ':'Wind up to ','Sol ':'Sun ','Vento ':'Wind ',
  /* mensagens do servidor */
  'Hora inválida.':'Invalid time.','Endereço físico inválido (ex.: AA:BB:CC:DD:EE:FF).':'Invalid physical address (e.g. AA:BB:CC:DD:EE:FF).',
  'Isso não parece um utilizador do GitHub.':'That doesn’t look like a GitHub user.','Escreve o repositório assim: utilizador/nome':'Write the repository like this: user/name',
@@ -2963,9 +4413,9 @@ function desenharAgenda(){var c=S.cal,agora=new Date(),h='',A=$('#agenda');
   else if(!c.configurado)h=msgLinha('',tr('Liga o Google Calendar'),tr('No Termux: <code>python painel.py --calendario</code>'));
   else if(!S.evs.length&&c.ok===false&&!c.t)h=msgLinha('erro',tr('Calendário indisponível'),esc(c.erro||''));
   else if(!S.evs.length&&c.ok===null)h=msgLinha('',tr('A ler o calendário…'));
-  else{var l=proximos(agora,4);
-    if(!l.length)h=msgLinha('',tr('Agenda livre'),tr('Nada marcado nos próximos meses'));
-    l.forEach(function(p){h+=proximaLinha(p.x,p.k,agora);});}
+  else{var px=proximos(agora,4);
+    if(!px.length)h=msgLinha('',tr('Agenda livre'),tr('Nada marcado nos próximos meses'));
+    px.forEach(function(p){h+=proximaLinha(p.x,p.k,agora);});}
   $('#evs').innerHTML=h;encaixarAgenda();}
 function encaixarAgenda(){var A=$('#agenda'),E=$('#evs');A.classList.remove('aperta','rola');
   if(S.sel||S.vista==='pc'||S.vista==='tempo'){if(A.scrollHeight>A.clientHeight+1)A.classList.add('rola');}     /* o dia mostra tudo: desliza se nao couber */
@@ -3000,17 +4450,19 @@ function desenharAlarmes(a){var k=JSON.stringify(a||null);if(k===S.alK)return;S.
   if(perto)px.innerHTML=svg(18,P_AL)+hm(new Date(a.prox));
   $('#bal').classList.toggle('ativo',S.vista==='alarme');
   mostra($('#toque'),!!a.a_tocar);bipes(!!a.a_tocar&&!a.som);
-  if(a.a_tocar){$('#tqh').textContent=hm(new Date());$('#tqs').textContent=tr('Despertador das ')+a.a_tocar.hora;
+  if(a.a_tocar&&a.a_tocar.desde!==S.tocouDesde){S.tocouDesde=a.a_tocar.desde;var nm=a.a_tocar.nome;   /* lembrete: diz o que e */
+    if(nm&&typeof falar==='function')setTimeout(function(){falar(/^Temporizador/.test(nm)?'Terminou o '+nm.charAt(0).toLowerCase()+nm.slice(1)+'.':'Lembrete: '+nm+'.');},800);}
+  if(a.a_tocar){$('#tqh').textContent=hm(new Date());$('#tqs').textContent=a.a_tocar.nome||(tr('Despertador das ')+a.a_tocar.hora);
     $('#tqa').textContent=tr('Adiar ')+(a.soneca_min||5)+' min';}
   clearTimeout(S.alT);                                     /* a hora certa a pagina pergunta logo (o som vem do Termux) */
   if(a.prox){var ms=a.prox-Date.now()+1200;if(ms>0&&ms<864e5)S.alT=setTimeout(function(){atualizar();setTimeout(atualizar,3000);},ms);}
   if(S.vista==='alarme'&&!S.alEd)desenharVista();}
-function vistaAlarmes(){var a=S.al||{lista:[]},h='',agora=Date.now();
-  if(a.soneca)h+='<div class="al son"><div class="alh"><b>'+tr('Adiado · toca às ')+hm(new Date(a.soneca.t))+'</b></div>'
+function vistaAlarmes(){var a=S.al||{lista:[]},h='';
+  if(a.soneca)h+='<div class="al son"><div class="alh"><b>'+tr('Adiado · toca às ')+hm(new Date(a.soneca.t))+(a.soneca.nome?' · '+esc(a.soneca.nome):'')+'</b></div>'
     +'<button class="btxt" data-semsoneca="1">'+tr('Cancelar')+'</button></div>';
-  a.lista.forEach(function(x){var sub=diasTexto(x.dias);
+  a.lista.forEach(function(x){var sub=x.em?(x.nome||rotulo(new Date(x.em*1000))):(x.nome?x.nome+' · ':'')+diasTexto(x.dias);
     if(x.ativo&&x.prox&&x.prox===a.prox&&!a.soneca)sub+=' · '+quando(new Date(x.prox));   /* o proximo a tocar */
-    else if(x.ativo&&x.prox&&!x.dias.length)sub+=' · '+(L==='en'?rotulo(new Date(x.prox)):rotulo(new Date(x.prox)).toLowerCase());
+    else if(x.ativo&&x.prox&&!x.dias.length&&!x.em)sub+=' · '+(L==='en'?rotulo(new Date(x.prox)):rotulo(new Date(x.prox)).toLowerCase());
     h+='<div class="al'+(x.ativo?'':' off')+'" data-al="'+esc(x.id)+'"><div class="alh"><b>'+p2(x.h)+':'+p2(x.m)+'</b><small>'+esc(sub)+'</small></div>'
       +'<button class="sw'+(x.ativo?' on':'')+'" data-sw="'+esc(x.id)+'" aria-label="Ligar ou desligar"><i></i></button></div>';});
   if(!a.lista.length&&!a.soneca)h='<div class="pc"><div class="pci">'+svg(38,P_AL)+'</div><div class="pce">'+tr('Sem despertadores')+'</div>'
@@ -3075,6 +4527,367 @@ function bipes(sim){if(!sim){if(som){clearInterval(som.t);try{som.c.close();}cat
 $('#tqp').onclick=function(){mostra($('#toque'),false);bipes(false);pedirAlarme('/api/alarmes/parar',{adiar:false});};
 $('#tqa').onclick=function(){mostra($('#toque'),false);bipes(false);pedirAlarme('/api/alarmes/parar',{adiar:true});};
 
+/* ================= assistente de voz (portugues de Portugal) =================
+   Liga-se nas Definicoes: o microfone fica a escuta da palavra «Painel»; depois disso, o pedido e percebido pelo
+   reconhecimento de voz do Chrome (Google, precisa de internet); sem internet usa o Vosk do proprio telemovel.
+   O painel trata o pedido e a resposta e dita pela voz portuguesa do Android. */
+var SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+var V={falhasGoogle:0,cfg:{falar:true,chamar:false,instalado:false,v:0,tts:false},ocupado:false,rec:null,tFecho:0,tFala:0,tRec:0,semGoogle:false,
+       vozPt:undefined,ultimoToque:'',
+       k:{estado:'',erro:'',modelo:null,pModelo:null,rec:null,cmd:null,ctx:null,stream:null,no:null,taxa:48000,
+          seg:null,fila:[],atraso:0,falou:0,uttFala:0,saltadas:0,chao:0.01,pre:[],ultimo:0,parcial:0,pausa:true,modo:'palavra',iniciando:false}};
+function mostrarAssist(est,q,r){var A=$('#assist');A.className='assist '+est;$('#asq').textContent=q||'';$('#asr').textContent=r||'';
+  sitioAssist(A);clearTimeout(V.tFecho);}
+/* o icone fica no cabecalho do lado direito (mes ou vista aberta), logo a seguir ao titulo; sem cabecalho, fica em baixo */
+function sitioAssist(A){var cs=document.querySelectorAll('.palco .mcab,.palco .vcab'),c=null,t,r,x,w=A.offsetWidth,i,rg;
+  for(i=0;i<cs.length&&!c;i++){r=cs[i].getBoundingClientRect();if(r.width&&r.height)c=cs[i];}
+  if(!c||!w){A.style.left=A.style.top=A.style.bottom=A.style.marginLeft='';return;}
+  r=c.getBoundingClientRect();t=c.querySelector('#mtit,.vt');x=r.left+r.width/2-w/2;
+  if(t){try{rg=document.createRange();rg.selectNodeContents(t);x=Math.min(rg.getBoundingClientRect().right+14,r.right-w-96);}catch(e){}}
+  A.style.left=Math.round(x)+'px';A.style.top=Math.round(r.top+(r.height-w)/2)+'px';A.style.bottom='auto';A.style.marginLeft='0';}
+function reposAssist(){var A=$('#assist');if(A&&!A.classList.contains('v'))sitioAssist(A);}
+function semVoz(){var A=$('#assist');if(!A.classList.contains('v'))A.classList.add('txt');}   /* nao deu para falar: mostra escrito */
+function tempoFecho(t){return $('#assist').classList.contains('txt')?Math.max(4000,(t||'').length*45):700;}
+function fecharAssist(){clearTimeout(V.tFecho);clearTimeout(V.tFala);clearInterval(V.tRec);calarVoz();
+  if(V.rec){try{V.rec.abort();}catch(e){}V.rec=null;}
+  var k=V.k;if(k.cmd){try{k.cmd.remove();}catch(e){}k.cmd=null;}k.modo='palavra';k.g=null;
+  mostra($('#assist'),false);V.ocupado=false;retomarChamada();}
+function fecharDepois(ms){clearTimeout(V.tFecho);V.tFecho=setTimeout(fecharAssist,ms);}
+function erroAssist(msg){mostrarAssist('erro',V.ultimoPedido||'',msg);registoVoz('erro: '+msg);
+  falar(msg.replace(/\s*\([^)]*\)/g,'').replace(/(respondeu \d+):.*$/,'$1'),function(){V.ocupado=false;fecharDepois(Math.max(1200,tempoFecho(msg)));});}
+function calarVoz(){try{if(window.speechSynthesis)speechSynthesis.cancel();}catch(e){}}
+
+function ouvirPedido(){
+  if(V.ocupado&&V.rec){try{V.rec.stop();}catch(e){}return;}
+  V.ocupado=true;V.ultimoPedido='';clearTimeout(V.tFala);calarVoz();
+  mostrarAssist('ouvir',tr('A ouvir…'),'');
+  if(V.k.modelo&&(!V.cfg.google||V.semGoogle||!SR)){silenciarChamada();return ouvirVosk();}   /* o mesmo microfone: nao o larga */
+  pausarChamada();
+  if(SR)setTimeout(function(){if(V.ocupado&&!V.rec)ouvirGoogle();},V.k.ctx?500:0);   /* o Android larga o microfone */
+  else erroAssist(tr('Este navegador não reconhece voz.'));}
+function silenciarChamada(){var k=V.k;k.pausa=true;fimFrase();k.parcial=0;}   /* deixa de ouvir «Painel», sem largar o microfone */
+function largarGoogle(msg){V.semGoogle=true;V.falhasGoogle=0;   /* o reconhecimento do Google nao funciona aqui: usa o do telemovel */
+  registoVoz('passo a usar o reconhecimento do telemóvel ('+msg+')');}
+/* Fim do pedido: nao fica a espera do reconhecedor. Quando deixa de chegar texto novo durante 1,2 s, da o pedido por
+   terminado e usa o que ouviu (no Android o reconhecimento as vezes nao acaba sozinho, ou acaba sem o texto "final"). */
+var CALADO=1200,SEM_FALA=7000,MAXIMO=15000;
+function ouvirGoogle(){var r,final='',parcial='',erro='',feito=false,inicio=Date.now(),ultimo=0,parou=0,som=false;
+  try{r=new SR();}catch(e){return V.k.modelo?ouvirVosk():erroAssist(tr('Este navegador não reconhece voz.'));}
+  V.rec=r;r.lang='pt-PT';r.interimResults=true;r.maxAlternatives=1;r.continuous=false;
+  var texto=function(){return (final||parcial).trim();};
+  var parar=function(porque){if(parou||feito)return;parou=Date.now();registoVoz('google: parar ('+porque+')');try{r.stop();}catch(e){}};
+  var concluir=function(){if(feito)return;feito=true;clearInterval(V.tRec);if(V.rec===r)V.rec=null;
+    try{r.abort();}catch(e){}
+    var tx=texto();registoVoz('google: fim, som='+(som?'sim':'não')+', erro='+(erro||'-')+', texto=«'+tx+'»');
+    if(tx){V.falhasGoogle=0;return enviarPedido(tx);}
+    if(V.k.modelo&&(!erro||erro==='no-speech')&&++V.falhasGoogle>=2){largarGoogle('2 vezes sem texto');
+      return erroAssist(tr('Não ouvi nada. A partir de agora uso o reconhecimento do telemóvel: diz «{n}» outra vez.').replace('{n}',nomeVoz()));}
+    if(/network|service-not-allowed|language-not-supported|audio-capture/.test(erro)&&V.k.modelo){   /* sem Google: ouve com o Vosk */
+      if(erro!=='network')V.semGoogle=true;return ouvirVosk();}
+    erroAssist(erro==='not-allowed'?tr('O microfone não está autorizado: no Chrome, toca no cadeado ao lado do endereço e permite o microfone.')
+      :erro==='network'?tr('Sem internet para perceber o pedido.')
+      :(erro&&erro!=='no-speech'&&erro!=='aborted')?tr('Não consegui ouvir')+' ('+erro+').':tr('Não ouvi nada.'));};
+  r.onaudiostart=function(){som=true;registoVoz('google: microfone aberto');};
+  r.onresult=function(e){var f='',p='',i;for(i=0;i<e.results.length;i++){
+      if(e.results[i].isFinal)f+=e.results[i][0].transcript;else p+=e.results[i][0].transcript;}
+    final=f;parcial=p;ultimo=Date.now();mostrarAssist('ouvir',(f+p)||tr('A ouvir…'),'');
+    if(f&&!p)parar('texto final');};
+  r.onspeechend=function(){if(texto())parar('acabou de falar');};
+  r.onerror=function(e){erro=e.error||'erro';};
+  r.onend=function(){concluir();};
+  try{r.start();}catch(e){V.rec=null;registoVoz('google: nao arrancou ('+e+')');return V.k.modelo?ouvirVosk():erroAssist(tr('Não consegui ligar o microfone.'));}
+  registoVoz('google: a ouvir');
+  clearInterval(V.tRec);
+  V.tRec=setInterval(function(){var a=Date.now();
+    if(parou&&a-parou>1500)return concluir();                       /* pediu para parar e o Chrome nao acabou */
+    if(!som&&!ultimo&&a-inicio>2500&&V.k.modelo){                     /* o Google nao conseguiu o microfone */
+      feito=true;clearInterval(V.tRec);if(V.rec===r)V.rec=null;try{r.abort();}catch(e){}
+      largarGoogle('o Google não recebeu som');return setTimeout(ouvirVosk,400);}
+    if(ultimo&&a-ultimo>CALADO)return parar('calado');               /* ja ha texto e nao chega mais */
+    if(!ultimo&&a-inicio>SEM_FALA)return parar(som?'sem fala':'sem som');
+    if(a-inicio>MAXIMO)parar('maximo');},200);}
+/* palavras e frases que o assistente percebe: o reconhecedor do telemovel fica muito mais certeiro so com elas */
+var GRAM_PEDIDO=JSON.stringify(['que horas são','que dia é hoje','diz me as horas',
+  'como está o tempo','como vai estar o tempo hoje','como vai estar o tempo amanhã','que tempo vai fazer amanhã','vai chover hoje',
+  'vai chover amanhã','está frio','qual é a temperatura','o tempo esta semana','o tempo no fim de semana','a previsão para amanhã',
+  'o que tenho hoje','o que tenho amanhã','tenho alguma coisa amanhã','qual é o próximo evento','a minha agenda de hoje',
+  'acorda me às','acorda me amanhã às','acorda me daqui a','põe um despertador para as','despertador para as','alarme para as',
+  'todos os dias','nos dias úteis','ao fim de semana','de segunda a sexta',
+  'temporizador de minutos','temporizador de uma hora','avisa me daqui a minutos','lembra me de','lembra me daqui a',
+  'que despertadores tenho','quais são os despertadores','desliga o despertador','desliga o despertador das','apaga o despertador das',
+  'cancela o temporizador','liga o despertador das','desliga todos os despertadores',
+  'para','pára','chega','já acordei','adia','mais cinco minutos',
+  'liga o computador','o computador está ligado','como está o jogo','qual é o resultado','quando joga o porto','o porto joga hoje',
+  'resultado do benfica','resultado do sporting','como está portugal','quantas contribuições tenho','mostra o github',
+  'abre as definições','mostra os despertadores','mostra a previsão','mostra o computador','fecha','volta','atualiza',
+  'olá','bom dia','boa tarde','boa noite','obrigado','obrigada','como estás','como te chamas','o que sabes fazer','ajuda','conta uma piada',
+  'um uma dois duas três quatro cinco seis sete oito nove dez onze doze treze catorze quatorze quinze dezasseis dezesseis dezassete dezessete dezoito dezanove dezenove vinte trinta quarenta cinquenta',
+  'e meia','e um quarto','menos um quarto','meio dia','meia noite','da manhã','da tarde','da noite','horas','hora','minutos','minuto','segundos',
+  'segunda','terça','quarta','quinta','sexta','sábado','domingo','segundas','terças','quartas','quintas','sextas','sábados','domingos','feira',
+  'hoje','amanhã','depois de amanhã','dia','no dia',
+  'ligar à mãe','ligar ao pai','ligar à avó','ligar ao avô','comprar pão','tirar o bolo do forno','regar as plantas','tomar o medicamento',
+  'levar o lixo','estudar','ir ao ginásio','jantar','almoço','reunião','aula','trabalho','[unk]']);
+function semUnk(t){return String(t||'').replace(/\[unk\]/g,' ').replace(/\s+/g,' ').trim();}
+function ouvirVosk(){var k=V.k,feito=false,texto='',ultimo=0,inicio=Date.now(),rc=null;mostrarAssist('ouvir',tr('A ouvir…'),'');
+  var concluir=function(tx){if(feito)return;feito=true;clearInterval(V.tRec);k.modo='palavra';k.cmd=null;
+    if(rc){try{rc.remove();}catch(e){}}tx=semUnk(tx||texto);
+    registoVoz('telemóvel: fim, volume máximo '+Math.round(k.pico*1000)/1000+', texto=«'+tx+'»');
+    if(tx)return enviarPedido(tx);
+    erroAssist(k.pico<0.003?tr('Não ouvi nada: o microfone não está a dar som.'):tr('Não percebi. Fala um pouco mais perto e devagar.'));};
+  ligarMic().then(function(){if(k.cmd){try{k.cmd.remove();}catch(e){}}
+    rc=new k.modelo.KaldiRecognizer(k.taxa,GRAM_PEDIDO);k.cmd=rc;k.pico=0;
+    rc.on('partialresult',function(m){var p=semUnk((m.result||{}).partial);
+      if(!feito&&p&&p!==texto){texto=p;ultimo=Date.now();mostrarAssist('ouvir',p,'');}});
+    rc.on('result',function(m){var tx=semUnk((m.result||{}).text);if(tx)concluir(tx);});
+    setTimeout(function(){if(!feito)k.modo='pedido';},200);registoVoz('telemóvel: a ouvir o pedido');inicio=Date.now();
+    clearInterval(V.tRec);
+    V.tRec=setInterval(function(){var a=Date.now();
+      if(ultimo&&a-ultimo>CALADO)return concluir();                 /* o texto deixou de mudar: acabou */
+      if((!ultimo&&a-inicio>SEM_FALA)||a-inicio>MAXIMO)concluir();},200);
+  }).catch(function(e){registoVoz('telemóvel: microfone falhou ('+(e&&e.name||e)+')');erroAssist(tr('Não consegui ligar o microfone.'));});}
+var vozReg=[];
+function registoVoz(m){vozReg.push(m);if(vozReg.length>1)return;   /* fica no painel.log (para perceber o que correu mal) */
+  setTimeout(function(){var l=vozReg.splice(0);fetch('/api/voz/registo',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({linhas:l})}).catch(function(){});},400);}
+function enviarPedido(tx){V.ultimoPedido=tx;mostrarAssist('pensar',tx,'');tocou();
+  fetch('/api/voz',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({texto:tx})})
+    .then(function(r){return r.json();}).then(function(r){mostrarAssist('falar',tx,r.texto);fazerAcao(r.acao);
+      falar(r.fala||r.texto,function(){V.ocupado=false;fecharDepois(tempoFecho(r.texto));});})
+    .catch(function(){erroAssist(tr('Sem ligação ao painel'));});}
+function fazerAcao(a){if(!a)return;tocou();
+  if(a.acao==='abrir'){if(S.vista!==a.vista)abrir(a.vista);if(a.vista==='def')carregarDef();
+    if(a.vista==='pc')fetch('/api/pc/verificar',{method:'POST'}).catch(function(){});}
+  else if(a.acao==='fechar')voltar();
+  else if(a.acao==='dia'){if(S.sel!==a.k){S.sel=null;escolherDia(a.k);}}
+  else if(a.acao==='alarmes'){S.alK='';if(S.vista!=='alarme')abrir('alarme');setTimeout(atualizar,300);}}
+
+/* falar: a voz portuguesa do Android (pelo Chrome). Antes de alguem tocar no ecra o Chrome nao deixa a pagina falar;
+   nesse caso, se houver Termux:API, fala o Termux. */
+function vozesPt(){var vs=[];try{vs=speechSynthesis.getVoices();}catch(e){}
+  return vs.filter(function(v){return (v.lang||'').replace('_','-').toLowerCase()==='pt-pt';});}
+function vozPt(){if(V.vozPt)return V.vozPt;var vs=vozesPt(),i,m=null,qual=(S.def&&S.def.v&&S.def.v.voz_escolha)||V.cfg.voz||'';
+  for(i=0;i<vs.length;i++){if(vs[i].name===qual){m=vs[i];break;}if(!m||(vs[i].localService&&!m.localService))m=vs[i];}
+  if(vs.length)V.vozPt=m;return m;}
+function vozNum(k,c){var v=S.def&&S.def.v&&S.def.v[k];return v?v/100:(V.cfg[c]||1);}
+function falarServidor(t){fetch('/api/voz/falar',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({texto:t})}).catch(function(){});}
+/* dizer: a voz do Chrome. fim(true) quando acaba; fim(false, porque) se nao deu (sem toque no ecra, nao comecou...) */
+function dizer(t,limite,fim,inicio){var feito=false,tm=0,u,acaba=function(ok,porque){if(feito)return;feito=true;clearTimeout(tm);fim(ok,porque);};
+  if(!window.speechSynthesis||!window.SpeechSynthesisUtterance)return acaba(false,'o Chrome não tem voz');
+  if(V.vozBloqueada)return acaba(false,'o Chrome só deixa falar depois de um toque no ecrã');
+  try{u=new SpeechSynthesisUtterance(t);var vz=vozPt();u.lang='pt-PT';if(vz)u.voice=vz;
+    u.rate=vozNum('voz_velocidade','vel');u.pitch=vozNum('voz_tom','tom');
+    u.onstart=function(){clearTimeout(tm);if(inicio)inicio();
+      tm=setTimeout(function(){acaba(true);},Math.min(30000,4000+t.length*110));};   /* as vezes o Android nao avisa o fim */
+    u.onend=function(){acaba(true);};
+    u.onerror=function(e){var er=e&&e.error;if(er==='interrupted'||er==='canceled'){feito=true;clearTimeout(tm);return;}
+      if(er==='not-allowed'){V.vozBloqueada=true;return acaba(false,'o Chrome só deixa falar depois de um toque no ecrã');}
+      acaba(false,'erro da voz: '+er);};
+    tm=setTimeout(function(){try{speechSynthesis.cancel();}catch(x){}
+      V.vozBloqueada=true;                                    /* ate ao proximo toque no ecra, fala logo o Termux */
+      acaba(false,'a voz do Chrome não começou');},limite);
+    if(speechSynthesis.speaking||speechSynthesis.pending)speechSynthesis.cancel();
+    speechSynthesis.speak(u);}catch(e){acaba(false,'erro da voz: '+e);}}
+function falar(t,depois){var feito=false,est=Math.min(25000,1500+t.length*70),t0=Date.now();
+  var acabou=function(){if(feito)return;feito=true;clearTimeout(V.tFala);if(depois)depois();retomarChamada();};
+  if(!V.cfg.falar||!t){if(t)semVoz();return acabou();}
+  silenciarChamada();                                         /* enquanto fala, nao se ouve a si propria */
+  V.tFala=setTimeout(acabou,est+8000);
+  dizer(t,2500,function(ok,porque){if(ok)return acabou();
+      if(V.cfg.tts){registoVoz('falei pelo Termux ('+porque+')'+(V.tCalou?', '+(Date.now()-V.tCalou)+' ms depois de te calares':''));V.tCalou=0;falarServidor(t);clearTimeout(V.tFala);V.tFala=setTimeout(acabou,est);}
+      else{registoVoz('não consegui falar ('+porque+')');semVoz();acabou();}},
+    function(){var a=Date.now();registoVoz('comecei a falar '+(a-t0)+' ms depois de ter a resposta'
+      +(V.tCalou?' ('+(a-V.tCalou)+' ms depois de te calares)':''));V.tCalou=0;});}
+if(window.speechSynthesis&&speechSynthesis.addEventListener)speechSynthesis.addEventListener('voiceschanged',function(){V.vozPt=undefined;
+  if(S.vista==='def'&&!S.defEq&&!(document.activeElement&&document.activeElement.tagName==='INPUT'))vistaDefinicoes();});
+
+/* chamar por «Painel»: o Vosk ouve so essa palavra, no proprio telemovel. Para gastar pouco, so lhe passa o som
+   quando ha alguem a falar perto (o resto do tempo so mede o volume). */
+function nomeVoz(){return V.cfg.nome||'Painel';}
+function chaveNome(){return nomeVoz().toLowerCase().replace(/\s+/g,' ').trim();}
+function gramatica(){var n=chaveNome();return JSON.stringify([n,'olá '+n,'ei '+n,'[unk]']);}
+function temNome(t){return (' '+String(t||'').toLowerCase()+' ').indexOf(' '+chaveNome()+' ')>=0;}
+function estadoChamada(e,erro){var k=V.k,A=$('#assist'),antes=k.estado;k.estado=e;k.erro=erro||'';var l=$('#dvoz');if(l)l.textContent=textoChamada();
+  if(e==='toque'&&!V.ocupado){mostrarAssist('espera','','');if(antes!=='toque')registoVoz('à espera de um toque no ecrã: o Chrome não deixa ouvir antes');}
+  else if(A&&A.classList.contains('espera'))mostra(A,false);}
+function textoChamada(){var k=V.k,ligado=S.def&&S.def.v?S.def.v.voz_chamar:V.cfg.chamar;
+  if(!ligado)return tr('Desligado: o microfone não está a ouvir.');
+  if(!V.cfg.instalado)return tr('Falta instalar, no Termux: ')+'python painel.py --voz instalar';
+  return {preparar:tr('A preparar… (da primeira vez demora um pouco)'),
+    ouvir:tr('A ouvir. Diz «{n}» e faz o pedido.').replace('{n}',nomeVoz())+(V.cfg.nuvem?'':' '+tr('Para perceber melhor, no Termux: ')+'python painel.py --voz gemini'),
+    toque:tr('Toca no ecrã uma vez para eu começar a ouvir.'),erro:tr('Não está a funcionar: ')+k.erro}[k.estado]||tr('A começar…');}
+function carregarVosk(){var k=V.k;if(k.pModelo)return k.pModelo;estadoChamada('preparar');
+  k.pModelo=new Promise(function(sim,nao){if(window.Vosk)return sim();var sc=document.createElement('script');
+      sc.src='/voz/vosk.js?v='+V.cfg.v;sc.onload=function(){sim();};sc.onerror=function(){nao(new Error(tr('não consegui carregar o reconhecedor')));};
+      document.head.appendChild(sc);})
+    .then(function(){return new Promise(function(sim,nao){var m=new Vosk.Model(location.origin+'/voz/modelo-pt.tar.gz?v='+V.cfg.v),t;
+      t=setTimeout(function(){nao(new Error(tr('o modelo demorou demasiado a carregar')));},240000);
+      m.on('load',function(x){clearTimeout(t);if(x.result)sim(m);else nao(new Error(tr('o modelo não carregou')));});
+      m.on('error',function(x){clearTimeout(t);nao(new Error(x.error||tr('o modelo não carregou')));});});})
+    .then(function(m){k.modelo=m;return m;});
+  k.pModelo.catch(function(e){k.pModelo=null;estadoChamada('erro',String(e&&e.message||e));});
+  return k.pModelo;}
+function ligarMic(){var k=V.k;if(k.stream)return Promise.resolve();
+  return navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}})
+    .then(function(st){k.stream=st;var C=window.AudioContext||window.webkitAudioContext,src;
+      if(!k.ctx){try{k.ctx=new C({sampleRate:16000});}catch(e){k.ctx=new C();}}      /* 16 kHz: 3 vezes menos trabalho */
+      try{src=k.ctx.createMediaStreamSource(st);}catch(e){try{k.ctx.close();}catch(x){}k.ctx=new C();src=k.ctx.createMediaStreamSource(st);}
+      k.taxa=k.ctx.sampleRate;k.npre=Math.ceil(0.4*k.taxa/2048);
+      var pr=k.ctx.createScriptProcessor(2048,1,1);pr.onaudioprocess=processarAudio;
+      src.connect(pr);pr.connect(k.ctx.destination);k.no={src:src,pr:pr};
+      k.ctx.onstatechange=function(){if(k.ctx&&k.ctx.state==='running'&&k.estado==='toque')estadoChamada('ouvir');};
+      if(k.ctx.state==='suspended')k.ctx.resume().catch(function(){});});}
+function desligarMic(){var k=V.k;if(k.no){try{k.no.src.disconnect();k.no.pr.disconnect();}catch(e){}k.no.pr.onaudioprocess=null;k.no=null;}
+  if(k.stream){k.stream.getTracks().forEach(function(x){x.stop();});k.stream=null;}}
+/* O reconhecedor (no telemovel) pode ser mais lento do que o som: conta-se o que lhe foi dado e o que ja respondeu.
+   Cada frase so lhe da os primeiros 2 s (o «Painel» vem no inicio) e, se ele estiver atrasado, a frase salta-se:
+   assim nunca acumula atraso (era isso que fazia demorar a responder ou nao responder). */
+var SEG_MAX=2000,ATRASO_MAX=1200;
+function darVosk(b){var k=V.k;k.rec.acceptWaveformFloat(b,k.taxa);k.fila.push(Date.now());}
+function contaVosk(){var k=V.k,t=k.fila.shift();if(t)k.atraso=Date.now()-t;}
+function atrasoVosk(){var k=V.k,a=Date.now();
+  if(k.fila.length&&a-k.fila[0]>10000){registoVoz('o reconhecedor deixou de responder há 10 s: recomeço');k.fila=[];}
+  return k.fila.length?a-k.fila[0]:0;}
+function fimFrase(){var k=V.k,g=k.seg;k.seg=null;k.parcial=0;
+  if(g&&g.ms&&k.rec){try{k.rec.retrieveFinalResult();k.fila.push(Date.now());}catch(x){}}}
+function processarAudio(e){var k=V.k,d=e.inputBuffer.getChannelData(0),s=0,i,agora,c,ms,novo=false,g,dar;
+  if(k.modo==='pedido'){if(k.cmd){k.cmd.acceptWaveformFloat(d,k.taxa);for(i=0;i<d.length;i+=8)if(Math.abs(d[i])>k.pico)k.pico=Math.abs(d[i]);}return;}
+  for(i=0;i<d.length;i+=4)s+=d[i]*d[i];var rms=Math.sqrt(s/(d.length/4)),fala=rms>Math.max(k.chao*2.5,0.004);
+  k.chao=rms<k.chao?k.chao*0.8+rms*0.2:k.chao*0.995+rms*0.005;               /* ruido de fundo do quarto */
+  agora=Date.now();if(fala)k.falou=agora;
+  if(k.modo==='gravar')return gravarPedaco(d,fala,agora);
+  if(k.modo!=='palavra'||k.pausa||!k.rec)return;
+  c=new Float32Array(d);ms=d.length/k.taxa*1000;
+  if(fala&&!k.seg){novo=true;k.seg={ms:0,fala:agora,falaMs:0,saltar:atrasoVosk()>ATRASO_MAX};k.utt=k.pre.slice();k.uttFala=0;
+    if(k.seg.saltar&&!(k.saltadas++%10))registoVoz('o reconhecedor está '+atrasoVosk()+' ms atrasado: não ouço esta frase');}
+  if(k.seg){g=k.seg;if(fala){g.fala=agora;g.falaMs+=ms;k.uttFala=g.falaMs;}
+    k.utt.push(c);if(k.utt.length*d.length>12*k.taxa)k.utt.shift();
+    dar=g.saltar?[]:(novo?k.pre.slice(-2):[]);if(!g.saltar&&g.ms<SEG_MAX)dar.push(c);   /* ao reconhecedor so 0,25 s de antes: chega mais depressa a palavra */
+    for(i=0;i<dar.length&&k.seg===g&&k.modo==='palavra';i++){g.ms+=ms;darVosk(dar[i]);}   /* pode chamar ja (chamado) */
+    if(k.seg===g&&agora-g.fala>=(g.saltar||g.ms>=SEG_MAX?400:900))fimFrase();}
+  k.pre.push(c);if(k.pre.length>(k.npre||3))k.pre.shift();}
+/* depois de «Painel»: grava ate o pedido acabar. Serve dizer tudo de seguida («Painel, que horas sao?») ou com uma pausa
+   («Painel» ... «que horas sao?»). Acaba quando, depois de haver pedido, ha 0,9 s de silencio. */
+function duracaoMs(ps,taxa){var n=0;(ps||[]).forEach(function(p){n+=p.length;});return n/taxa*1000;}
+function gravarPedido(repetir){var k=V.k,a=Date.now(),falava=a-(k.falou||0)<350,utt=repetir?[]:(k.utt||[]),antes=repetir?0:k.uttFala;
+  V.ocupado=true;calarVoz();silenciarChamada();clearTimeout(V.tFecho);
+  mostrarAssist('ouvir',repetir?tr('Diz o pedido…'):tr('A ouvir…'),'');
+  k.g={pedacos:utt.slice(),t0:a,silencio:falava?0:(k.falou||a),pausa:!falava,cont:0,nova:0,pedido:false,repetiu:!!repetir,
+       antes:duracaoMs(utt,k.taxa),avisou:false,ultFala:k.falou||a,esp:null};
+  if(!repetir)fetch('/api/voz/aquecer',{method:'POST'}).catch(function(){});   /* abre ja a ligacao a Google */
+  k.modo='gravar';
+  if(!falava&&antes>=1300)return acabarGravacao('já tinha acabado');   /* disse tudo antes de eu dar por ela */
+  registoVoz(repetir?'a gravar outra vez':'a gravar o pedido ('+(falava?'ainda a falar':'calado há '+(a-k.falou)+' ms')+')');
+  if(repetir)avisar(tr('Não percebi. Diz outra vez.'));}
+/* «Sim?»: diz-se quando, depois de «Painel», a pessoa espera. O som continua a ser gravado (pode comecar a falar por
+   cima), mas a propria voz nao conta como pedido. Sem voz no Chrome, fica so o icone (sem bips). */
+function avisar(t){var k=V.k,g=k.g;if(!g)return;g.avisou=true;g.aviso=Date.now();g.durante=0;g.ini=0;
+  dizer(t||tr('Sim?'),1500,function(ok,porque){if(k.g!==g)return;if(!ok)registoVoz('não disse «Sim?» ('+porque+'): só o ícone');
+      setTimeout(function(){if(k.g!==g)return;var a=Date.now(),eco=g.ini?a-g.ini:0;g.aviso=0;g.t0=a;g.pausa=true;g.nova=0;g.cont=0;
+        if(g.durante>=eco+500){g.pedido=true;registoVoz('falou por cima do aviso');}      /* comecou o pedido durante o «Sim?» */
+        if(!g.silencio&&a-(k.falou||0)>300)g.silencio=a;},ok?250:200);},
+    function(){g.ini=Date.now();registoVoz('disse «Sim?» '+(g.ini-g.aviso)+' ms depois');});}
+function gravarPedaco(d,fala,agora){var k=V.k,g=k.g,ms=d.length/k.taxa*1000;if(!g)return;
+  g.pedacos.push(new Float32Array(d));
+  if(g.aviso){if(fala)g.durante+=ms;return;}                 /* a dizer «Sim?»: grava, mas nao conta */
+  if(fala){g.ultFala=agora;if(g.esp)cancelarAntecipada(g);
+    if(g.silencio&&agora-g.silencio>=300)g.pausa=true;g.silencio=0;
+    if(g.pausa)g.nova+=ms;else g.cont+=ms;
+    if(g.nova>=250||g.cont>=800)g.pedido=true;}
+  else if(!g.silencio)g.silencio=agora;
+  /* mal se cala, o pedido ja vai sendo percebido; se voltar a falar, deita-se fora. Aos 0,7 s de silencio acaba. */
+  if(g.pedido&&g.silencio&&!g.esp&&V.cfg.nuvem&&agora-g.silencio>=250)antecipar(g);
+  if(g.pedido&&g.silencio&&agora-g.silencio>=700)return acabarGravacao('calou-se');
+  if(!g.pedido&&!g.avisou&&!g.verif&&g.silencio&&agora-g.silencio>=450)     /* disse o nome e ficou a espera */
+    return V.cfg.nuvem&&!g.repetiu?verificarNome(g):avisar();
+  if(!g.pedido&&agora-g.t0>=6000&&!(g.verif&&!g.avisou)){if(!g.avisou)return acabarGravacao('sem pedido');
+    registoVoz('não disse nada depois do aviso');return fecharAssist();}
+  if(agora-g.t0>=10000)acabarGravacao('máximo');}
+function fazerWav(ps,taxa){var n=0,i,j,o=0;ps.forEach(function(p){n+=p.length;});var x=new Float32Array(n);
+  ps.forEach(function(p){x.set(p,o);o+=p.length;});
+  var r=16000/taxa,m=Math.floor(n*r),y=new Int16Array(m),v,ini,fim,s;
+  for(i=0;i<m;i++){if(taxa===16000)v=x[i];
+    else{ini=Math.floor(i/r);fim=Math.max(ini+1,Math.min(n,Math.floor((i+1)/r)));s=0;for(j=ini;j<fim;j++)s+=x[j];v=s/(fim-ini);}
+    v=Math.max(-1,Math.min(1,v||0));y[i]=v<0?v*32768:v*32767;}
+  var b=new ArrayBuffer(44+m*2),dv=new DataView(b),w=function(p,t){for(var q=0;q<t.length;q++)dv.setUint8(p+q,t.charCodeAt(q));};
+  w(0,'RIFF');dv.setUint32(4,36+m*2,true);w(8,'WAVE');w(12,'fmt ');dv.setUint32(16,16,true);dv.setUint16(20,1,true);
+  dv.setUint16(22,1,true);dv.setUint32(24,16000,true);dv.setUint32(28,32000,true);dv.setUint16(32,2,true);dv.setUint16(34,16,true);
+  w(36,'data');dv.setUint32(40,m*2,true);new Int16Array(b,44).set(y);return b;}
+/* tira o silencio do principio e do fim (menos para enviar e para a Google ouvir) */
+function cortarSilencio(ps){var k=V.k,lim=Math.max(k.chao*2.5,0.004),i,j,s,d,ini=-1,fim=-1;
+  for(i=0;i<ps.length;i++){d=ps[i];s=0;for(j=0;j<d.length;j+=8)s+=d[j]*d[j];if(Math.sqrt(s/(d.length/8))>lim){if(ini<0)ini=i;fim=i;}}
+  return ini<0?ps:ps.slice(Math.max(0,ini-2),Math.min(ps.length,fim+3));}
+function transcreverWav(wav,ctl){return fetch('/api/voz/ouvir?so=texto',{method:'POST',headers:{'Content-Type':'audio/wav'},body:wav,
+  signal:ctl?ctl.signal:undefined}).then(function(r){return r.json();});}
+function antecipar(g){var ctl=window.AbortController?new AbortController():null;
+  g.esp={t:Date.now(),ctl:ctl,p:transcreverWav(fazerWav(cortarSilencio(g.pedacos),V.k.taxa),ctl)};g.esp.p.catch(function(){});}
+function cancelarAntecipada(g){if(g.esp&&g.esp.ctl){try{g.esp.ctl.abort();}catch(e){}}g.esp=null;g.cancelou=(g.cancelou||0)+1;}
+/* Antes de dizer «Sim?», confirma com a Google que foi mesmo o nome (o reconhecedor do telemovel as vezes confunde-o
+   com um ruido ou com outra palavra: assim um falso alarme fica calado, sem «Sim?» nem bips). Continua a gravar. */
+function verificarNome(g){var k=V.k;g.verif=Date.now();
+  transcreverWav(fazerWav(cortarSilencio(g.pedacos),k.taxa)).then(function(r){if(r.erro)throw {msg:r.erro};
+      return fetch('/api/voz/pedido',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ouvi:r.ouvi||''})})
+        .then(function(x){return x.json();});})
+    .then(function(r){if(k.g!==g||!V.ocupado)return;
+      if(r.ignorar){registoVoz('falso alarme (ouvi «'+(r.ouvi||'')+'»): fico calado');return fecharAssist();}
+      registoVoz('confirmei o nome em '+(Date.now()-g.verif)+' ms');
+      if(g.pedido){g.avisou=true;return;}                   /* entretanto comecou o pedido: continua a gravar */
+      if(r.so_chamada)return avisar();
+      k.g=null;k.modo='palavra';responderVoz(r,g);})         /* o pedido ja vinha junto */
+    .catch(function(){if(k.g===g&&!g.avisou&&!g.pedido)avisar();});}   /* sem Internet: avisa na mesma */
+function responderVoz(r,g){
+  if(r.erro)return erroAssist(tr('Não consegui perceber: ')+r.erro);
+  if(r.ignorar){registoVoz('ignorado: «'+(r.ouvi||'')+'»');return fecharAssist();}   /* nao era comigo */
+  if(r.so_chamada)return g.repetiu?erroAssist(tr('Não ouvi o pedido.')):gravarPedido(true);
+  V.ultimoPedido=r.ouvi;mostrarAssist('falar',r.ouvi,r.texto);fazerAcao(r.acao);
+  falar(r.fala||r.texto,function(){V.ocupado=false;fecharDepois(tempoFecho(r.texto));});}
+function acabarGravacao(motivo){var k=V.k,g=k.g;if(!g)return;k.g=null;k.modo='palavra';
+  var ps=cortarSilencio(g.pedacos),esp=g.esp,a=Date.now();V.tCalou=g.ultFala||a;
+  registoVoz('gravei '+(Math.round(duracaoMs(ps,k.taxa)/100)/10)+' s ('+motivo+'; antes '+Math.round(g.antes||0)+' ms, seguido '+Math.round(g.cont)
+    +' ms, depois da pausa '+Math.round(g.nova)+' ms'+(esp?'; já ia a ser percebido há '+(a-esp.t)+' ms':'')+(g.cancelou?'; '+g.cancelou+'× voltou a falar':'')+')');
+  mostrarAssist('pensar',tr('A perceber…'),'');
+  (esp?esp.p:transcreverWav(fazerWav(ps,k.taxa))).then(function(r){if(!V.ocupado)return null;
+      if(r.erro)throw {msg:r.erro};
+      return fetch('/api/voz/pedido',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({ouvi:r.ouvi||'',chamado:!!(g.avisou||g.repetiu)})}).then(function(x){return x.json();});})
+    .then(function(r){if(!r||!V.ocupado)return;responderVoz(r,g);})
+    .catch(function(e){if(!V.ocupado)return;erroAssist(e&&e.msg?tr('Não consegui perceber: ')+e.msg:tr('Sem ligação ao painel'));});}
+function chamado(n){var k=V.k,a=Date.now();if(V.ocupado||k.pausa||a-k.ultimo<3000)return;
+  if(k.uttFala<300){                                         /* som curto demais para ser o nome: um estalo, um ruido */
+    if(a-(k.falou||0)<250&&(n||0)<4)return setTimeout(function(){chamado((n||0)+1);},150);   /* ainda esta a falar: espera */
+    k.parcial=0;return registoVoz('ignorei um som curto ('+Math.round(k.uttFala)+' ms) que parecia «'+nomeVoz()+'»');}
+  k.ultimo=a;k.parcial=0;
+  fimFrase();                                                /* esquece o que ja ouviu (senao a palavra voltava a disparar) */
+  registoVoz('ouvi «'+nomeVoz()+'» (o reconhecedor deu por ela '+k.atraso+' ms depois do som)');tocou();
+  if(V.cfg.nuvem&&k.stream)gravarPedido();else ouvirPedido();}
+function iniciarChamada(){var k=V.k;if(!V.cfg.chamar||!V.cfg.instalado||k.iniciando||V.ocupado||document.hidden)return;
+  if(k.rec&&k.stream){k.pausa=false;return estadoChamada(k.ctx&&k.ctx.state==='suspended'?'toque':'ouvir');}
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)return estadoChamada('erro',tr('este navegador não deixa usar o microfone'));
+  k.iniciando=true;
+  carregarVosk().then(function(m){return ligarMic().then(function(){
+      if(!k.rec){k.rec=new m.KaldiRecognizer(k.taxa,gramatica());k.rec.setWords(true);k.recNome=chaveNome();
+        k.rec.on('partialresult',function(x){contaVosk();   /* com a nuvem a confirmar, responde a 1.a leitura; sem ela, a 2.a */
+          if(temNome((x.result||{}).partial)){if(++k.parcial>=(V.cfg.nuvem?1:2))chamado();}else k.parcial=0;});
+        k.rec.on('result',function(x){contaVosk();var r=x.result||{},ws=r.result||[],ok=false;k.parcial=0;
+          ws.forEach(function(w){if(w.word===chaveNome()&&(w.conf==null||w.conf>=0.6))ok=true;});
+          if(ok||((!ws.length||chaveNome().indexOf(' ')>0)&&temNome(r.text)))chamado();});}
+      if(V.ocupado||!V.cfg.chamar||document.hidden){desligarMic();return;}
+      k.pausa=false;estadoChamada(k.ctx.state==='suspended'?'toque':'ouvir');});})
+    .catch(function(e){if(V.k.estado!=='erro')estadoChamada('erro',e&&e.name==='NotAllowedError'?tr('sem autorização para usar o microfone'):String(e&&e.message||e));})
+    .then(function(){k.iniciando=false;});}
+function pausarChamada(){var k=V.k;k.pausa=true;fimFrase();if(k.modo!=='pedido')desligarMic();}
+function retomarChamada(){if(V.ocupado)return;if(V.cfg.chamar&&V.cfg.instalado)iniciarChamada();}
+function pararChamada(){var k=V.k;pausarChamada();desligarMic();if(k.rec){try{k.rec.remove();}catch(e){}k.rec=null;}k.fila=[];
+  if(k.modelo){try{k.modelo.terminate();}catch(e){}k.modelo=null;k.pModelo=null;}
+  if(k.ctx){try{k.ctx.close();}catch(e){}k.ctx=null;}estadoChamada('');}
+function vozConfig(c){if(!c)return;var k=JSON.stringify(c);if(k===V.cfgK)return;V.cfgK=k;
+  var antes=V.cfg;V.cfg=c;if(antes.voz!==c.voz)V.vozPt=null;
+  if(c.chamar&&c.instalado){if((antes.v!==c.v&&V.k.modelo)||(V.k.rec&&V.k.recNome!==chaveNome()))pararChamada();iniciarChamada();}
+  else if(V.k.rec||V.k.modelo||V.k.estado)pararChamada();
+  var l=$('#dvoz');if(l)l.textContent=textoChamada();}
+document.addEventListener('pointerdown',function(){var k=V.k;V.vozBloqueada=false;   /* o Chrome so deixa ouvir/falar depois de um toque */
+  if(k.ctx&&k.ctx.state==='suspended')k.ctx.resume().then(function(){if(k.estado==='toque')estadoChamada('ouvir');}).catch(function(){});},true);
+$('#assist').onclick=function(e){e.stopPropagation();if(this.classList.contains('espera'))return;fecharAssist();};   /* tocar no icone cancela */
+
 /* ================= botoes (quais e por que ordem: nas Definicoes) ================= */
 var BOT={pc:{el:'#bpc',vista:'pc',p:P_PC},github:{el:'#bgh',vista:'github',
   p:'M16.9 11a5 5 0 0 0-9.8 0H2v2h5.1a5 5 0 0 0 9.8 0H22v-2h-5.1zM12 15c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3z'},
@@ -3089,11 +4902,11 @@ function desenharBotoes(l){if(!l)return;var k=JSON.stringify(l);if(k===S.botoesK
 /* ================= definicoes ================= */
 var NUM={noite_espera_min:[0,60,1,' min'],pc_verificar_min:[1,60,1,' min'],calendario_min:[5,240,5,' min'],tempo_min:[10,240,10,' min'],
   meses_agenda:[1,12,1,''],brilho_noite:[1,100,5,' %'],brilho_transicao_min:[0,240,10,' min'],futebol_seg:[3,60,1,' s'],
-  soneca_min:[1,30,1,' min'],alarme_max_min:[1,60,1,' min'],brilho_dia:[5,100,5,' %']};
+  soneca_min:[1,30,1,' min'],alarme_max_min:[1,60,1,' min'],brilho_dia:[5,100,5,' %'],voz_velocidade:[60,150,5,' %'],voz_tom:[60,150,5,' %']};
 var ICO_MENOS=svg(20,'M19 13H5v-2h14v2z'),ICO_MAIS2=svg(20,'M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z');
 function hhmm(m){m=((m%1440)+1440)%1440;return p2(Math.floor(m/60))+':'+p2(m%60);}
 function minDe(t){var p=String(t||'00:00').split(':');return (+p[0])*60+(+p[1]);}
-function valorTxt(k){var v=S.def.v[k];if(NUM[k])return v+NUM[k][3];return v||'';}
+function valorTxt(k){var v=S.def.v[k];if((k==='voz_velocidade'||k==='voz_tom')&&+v===100)return tr('Normal');if(NUM[k])return v+NUM[k][3];return v||'';}
 function dSec(t){return '<div class="dsec">'+t+'</div>';}
 function dRow(tit,sub,dir,extra){return '<div class="dr'+(extra||'')+'"><div class="dtx"><b>'+tit+'</b>'+(sub?'<small>'+sub+'</small>':'')+'</div>'+(dir||'')+'</div>';}
 function dSw(id,on){return '<button class="sw'+(on?' on':'')+'" data-liga="'+id+'" aria-label="Ligar ou desligar"><i></i></button>';}
@@ -3110,6 +4923,11 @@ function linhaAtualizacao(){var a=S.def.atual||{},inf=(a.info||'').split('|'),hv
   if(a.estado==='erro')return dRow(tr('Não consegui ver se há versões novas'),esc(a.erro||''),'<button class="bton" data-procurar="1">'+tr('Tentar')+'</button>');
   return dRow(a.estado==='atual'?tr('Tens a versão mais recente'):tr('Atualizações'),a.estado==='atual'?tr('Pelo GitHub')+hv:tr('Pelo GitHub'),
     '<button class="bton" data-procurar="1">'+tr('Procurar')+'</button>');}
+/* a voz: o Chrome no Android so tem uma por lingua (a escolhida nas Definicoes do Android); noutros pode haver varias */
+var ICO_SOM=svg(18,'M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z');
+function linhaVoz(){var vs=vozesPt(),vz=vozPt(),nome=vz&&vs.length>1?vz.name:tr('Voz do Android');
+  return dRow(tr('Voz'),esc(nome)+(vs.length>1?'':' · '+tr('Para outras vozes: Definições do Android → Saída de texto para voz')),
+    (vs.length>1?'<button class="bton" data-mudarvoz="1">'+tr('Mudar')+'</button> ':'')+'<button class="bton" data-ouvirvoz="1">'+ICO_SOM+tr('Ouvir')+'</button>');}
 function vistaDefinicoes(){var D=S.def,v,h='',cmd=function(c){return tr('No Termux: <code>python painel.py ')+c+'</code>';};
   if(!D)return painelAberto(tr('Definições'),'<div class="pc"><div class="pcs">'+tr('A carregar…')+'</div></div>');
   v=D.v;
@@ -3157,6 +4975,11 @@ function vistaDefinicoes(){var D=S.def,v,h='',cmd=function(c){return tr('No Term
     h+=dRow(esc(e.nome),n+(n===1?tr(' competição'):tr(' competições')),dSw('eq'+i,e.ativo),' lk" data-eq="'+i);});
   h+=(v.futebol.length<6?'<div class="dr lk" data-eq="-1"><span class="dmais">'+ICO_MAIS2+tr('Juntar equipa')+'</span></div>':'')
     +dRow(tr('Em jogo, ver a cada'),'',dStp('futebol_seg'))+'</div>';
+  h+=dSec(tr('Assistente'))+'<div class="dg">'
+    +dRow(tr('Assistente de voz'),'<span id="dvoz">'+esc(textoChamada())+'</span>',dSw('voz_chamar',v.voz_chamar))
+    +dRow(tr('Nome'),tr('A palavra para o chamar'),dTx('voz_nome','Painel'))
+    +linhaVoz()
+    +dRow(tr('Velocidade'),'',dStp('voz_velocidade'))+dRow(tr('Tom'),tr('Mais grave ou mais agudo'),dStp('voz_tom'))+'</div>';
   h+=dSec(tr('Despertadores'))+'<div class="dg">'
     +dRow(tr('Adiar'),'',dStp('soneca_min'))+dRow(tr('Calar ao fim de'),'',dStp('alarme_max_min'))+'</div>';
   var antes=$('#vista .defs'),topo=antes?antes.scrollTop:0;   /* volta ao mesmo sitio da lista */
@@ -3181,6 +5004,7 @@ function guardarDef(o,redesenhar,ja){var k;for(k in o)pendDef[k]=o[k];clearTimeo
         if(!r.v){avisoDef(tr(r.erro)||tr('Não consegui guardar'),true);return;}
         var ok=r.ok,erro=r.erro;delete r.ok;delete r.erro;S.def=r;
         if(!ok){if(S.vista==='def'&&!S.defEq)vistaDefinicoes();avisoDef(tr(erro),true);return;}
+        if(r.voz)vozConfig(r.voz);
         if(redesenhar&&S.vista==='def'&&!S.defEq)vistaDefinicoes();
         avisoDef(tr('Guardado'));setTimeout(atualizar,1500);if('github_repo' in d)setTimeout(function(){seguirAtualizacao(0);},400);})
       .catch(function(){avisoDef(tr('Sem ligação ao painel'),true);});},ja?0:700);}
@@ -3214,6 +5038,10 @@ function pedirAtualizacao(acao){tocou();
       if(acao==='instalar'){var tI=setInterval(atualizar,2500);setTimeout(function(){clearInterval(tI);},90000);}})   /* recarrega mal o painel volte */
     .catch(function(){avisoDef(tr('Sem ligação ao painel'),true);});}
 function cliqueDefinicoes(e){var t=function(s){return e.target.closest(s);},b,v=S.def&&S.def.v;if(!v)return false;
+  if((b=t('[data-ouvirvoz]'))){V.vozBloqueada=false;falar(tr('Chamo-me {n}. É assim que eu falo.').replace('{n}',v.voz_nome||nomeVoz()));return true;}
+  if((b=t('[data-mudarvoz]'))){var vs=vozesPt(),at=vozPt(),i=Math.max(0,vs.indexOf(at)),nv=vs[(i+1)%vs.length];
+    if(nv){v.voz_escolha=nv.name;V.vozPt=null;guardarDef({voz_escolha:nv.name},true);V.vozBloqueada=false;
+      falar(tr('Chamo-me {n}. É assim que eu falo.').replace('{n}',v.voz_nome||nomeVoz()));}return true;}
   if((b=t('[data-refrescar]'))){tocou();b.classList.add('gira');fetch('/api/calendario/atualizar',{method:'POST'}).catch(function(){});
     avisoDef(tr('A atualizar…'));setTimeout(atualizar,1500);setTimeout(atualizar,5000);
     setTimeout(function(){b.classList.remove('gira');avisoDef(tr('Atualizado'));atualizar();},9000);return true;}
@@ -3231,9 +5059,10 @@ function cliqueDefinicoes(e){var t=function(s){return e.target.closest(s);},b,v=
     else if(id==='tarde')o.brilho_inicio=v.brilho_inicio?null:'21:00';
     else if(id==='bauto')o.brilho_dia=v.brilho_dia==='auto'?60:'auto';
     else if(id==='protecao'){o.protecao_ecra=!v.protecao_ecra;S.protecao=o.protecao_ecra;deslocar();}
+    else if(id==='voz_chamar'){o[id]=!v[id];v[id]=o[id];var c2=JSON.parse(JSON.stringify(V.cfg));c2.chamar=o[id]&&c2.instalado;vozConfig(c2);}
     else if(id.indexOf('b_')===0){var bi=id.slice(2),bl=v.botoes.slice(),bp=bl.indexOf(bi);
       if(bp>=0)bl.splice(bp,1);else bl.push(bi);o.botoes=bl;desenharBotoes(bl);}
-    else if(id.indexOf('eq')===0){var i=+id.slice(2),l=JSON.parse(JSON.stringify(v.futebol));l[i].ativo=!l[i].ativo;o.futebol=l;}
+    else if(id.indexOf('eq')===0){var ie=+id.slice(2),le=JSON.parse(JSON.stringify(v.futebol));le[ie].ativo=!le[ie].ativo;o.futebol=le;}
     for(var k in o)v[k]=o[k];vistaDefinicoes();guardarDef(o,true,true);return true;}
   if((b=t('[data-eq]'))){var j=+b.getAttribute('data-eq'),x=j>=0?v.futebol[j]:{id:'',nome:'',ligas:[],ativo:true};tocou();
     S.defEq={i:j,e:JSON.parse(JSON.stringify(x))};desenharVista();return true;}
@@ -3274,9 +5103,9 @@ function tocou(){S.toque=Date.now();}
 function botoes(){$('#bpc').classList.toggle('ativo',S.vista==='pc');$('#tempo').classList.toggle('ativo',S.vista==='tempo');$('#bgh').classList.toggle('ativo',S.vista==='github');
   $('#bal').classList.toggle('ativo',S.vista==='alarme');
   desenharJogo();}
-function voltar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;S.prevDia=null;if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();S.mes=null;S.toque=0;botoes();desenharMes();desenharQuadro();}
-function fechar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;botoes();desenharMes();desenharQuadro();}
-function abrir(v){tocou();S.vista=S.vista===v?null:v;S.alEd=null;S.defEq=null;S.prevDia=null;if(S.sel){S.sel=null;desenharMes();}botoes();desenharQuadro();}
+function voltar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;S.prevDia=null;if(document.activeElement&&document.activeElement.blur)document.activeElement.blur();S.mes=null;S.toque=0;botoes();desenharMes();desenharQuadro();reposAssist();}
+function fechar(){S.sel=null;S.vista=null;S.alEd=null;S.defEq=null;botoes();desenharMes();desenharQuadro();reposAssist();}
+function abrir(v){tocou();S.vista=S.vista===v?null:v;S.alEd=null;S.defEq=null;S.prevDia=null;if(S.sel){S.sel=null;desenharMes();}botoes();desenharQuadro();reposAssist();}
 function escolherDia(k){tocou();var d=dloc(k);S.sel=(S.sel===k)?null:k;S.vista=null;botoes();
   if(d.getMonth()!==S.mes.getMonth()||d.getFullYear()!==S.mes.getFullYear()){
     var lim=limitesMes(),m=inicioMes(d);if(m>=lim[0]&&m<=lim[1])S.mes=m;}
@@ -3320,7 +5149,7 @@ function atualizar(){if(aPedir)return;aPedir=true;
     S.falhas=0;modoDescanso(false);$('#bdef').classList.toggle('novo',!!r.atualizacao);
     if(!pendDef.botoes)desenharBotoes(r.botoes);desenharPC(r.pc);desenharGitHub(r.github);desenharTempo(r.tempo);
     if(r.futebol&&(!S.fut||r.futebol.rev!==S.fut.rev))desenharJogo(r.futebol);
-    desenharAlarmes(r.alarmes);
+    desenharAlarmes(r.alarmes);vozConfig(r.voz);
     vigiarJogo();
     if(r.ecra!==S.ecra){S.ecra=r.ecra;acordado();}
     var c=r.cal,antes=S.cal?[S.cal.configurado,S.cal.ok,S.cal.erro,S.cal.t].join('|'):'',novos=!!c.eventos;
@@ -3342,10 +5171,11 @@ function acordado(){
   if(S.ecra===false){if(trinco){try{trinco.release();}catch(e){}trinco=null;}return;}   /* noite: o Android pode apagar o ecra */
   try{if(navigator.wakeLock&&!trinco)navigator.wakeLock.request('screen').then(function(t){trinco=t;
     t.addEventListener('release',function(){trinco=null;});}).catch(function(){});}catch(e){}}
-document.addEventListener('visibilitychange',function(){if(!document.hidden){acordado();atualizar();vigiarJogo();}});
+document.addEventListener('visibilitychange',function(){if(!document.hidden){acordado();atualizar();vigiarJogo();retomarChamada();}
+  else{if(V.ocupado)fecharAssist();pausarChamada();}});
 document.addEventListener('contextmenu',function(e){e.preventDefault();});
 document.addEventListener('selectstart',function(e){if(e.target.tagName!=='INPUT')e.preventDefault();});
-addEventListener('resize',function(){ajustarRelogio();if(S.vista==='github')desenharVista();});
+window.addEventListener('resize',function(){ajustarRelogio();if(S.vista==='github')desenharVista();});
 
 if(L==='en'){var sp=document.querySelectorAll('.sem span');for(var i=0;i<7;i++)sp[i].textContent='MTWTFSS'.charAt(i);}
 $('#tqp').textContent=tr('Parar');$('#tqs').textContent=tr('Despertador');
@@ -3408,6 +5238,8 @@ if __name__ == "__main__":
             print("Uso: python painel.py --brilho 30   (0-100 %, ou auto)")
             sys.exit(1)
         sys.exit(0 if enviar_brilho(alvo if alvo == "auto" else int(alvo), detalhado=True) else 1)
+    if "--voz" in sys.argv:
+        sys.exit(configurar_voz(sys.argv[sys.argv.index("--voz") + 1:]))
     if "--arranque" in sys.argv:
         sys.exit(configurar_arranque(sys.argv[1:]))
     cfg = load_cfg()
@@ -3437,7 +5269,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGHUP, sair)
     carregar_cache(cfg)
     for parte in (loop_pc, loop_cal, loop_tempo, loop_ecra, loop_github, loop_futebol, loop_alarmes,
-                  loop_atualizacoes, vigiar_ficheiro):
+                  loop_atualizacoes, loop_medir_gemini, vigiar_ficheiro):
         em_fundo(parte)
     host = "0.0.0.0" if cfg["aberto_na_rede"] else "127.0.0.1"
     print(f"Painel {VERSAO_NOME} em http://localhost:{cfg['porta_painel']}  (Ctrl+C para parar)")

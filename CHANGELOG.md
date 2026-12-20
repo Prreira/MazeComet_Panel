@@ -3,6 +3,71 @@
 The installed version is shown in the dashboard under **Definições → Painel → Versão instalada** (Settings → Dashboard →
 Installed version).
 
+## 1.3 — 2026-12-20
+
+The Android app **Painel Ecrã** is unchanged in this version and stays at its own version, 1.1 (`app/painel-ecra.apk`).
+
+### Fixed
+- Alarms and timers: "às oito menos um quarto" (7:45), "1h30" as a duration, "um quarto de hora" and "12 e meia da noite" were
+  understood wrongly.
+- The dashboard only answers requests addressed to `localhost`, so a web page can't reach it through DNS rebinding.
+- A new `painel.py` that has correct syntax but fails when it starts is now tried first; the old version keeps running.
+- `painel.log` is rotated at 1 MB while the dashboard runs, and a timed-out Gemini request is no longer repeated.
+- Every request that changes something now only works from the phone and from the dashboard's own page. Before, seven of the
+  fourteen did not check it: another web page opened on the phone could stop an alarm, or with `"aberto_na_rede": true`
+  another device could create and delete alarms.
+- An alarm with an impossible exact time (e.g. in `config.json`) no longer stops every alarm and blanks the page; it is ignored.
+- A compressed (gzip) calendar is limited to 40 MB after it is decompressed too.
+- `python testes.py` checks the spoken phrases, the alarms and the night window, the address protection, the update and the log rotation (it doesn't touch your `config.json`).
+
+### Changed
+- **Update** installs the latest published version (a **Release** on GitHub), not the main branch.
+- The football data (ESPN) and Google's use the same connection code.
+- Removed the Groq/Whisper option (`--voz groq`); a leftover `voz_groq_chave` is deleted from `config.json` at start-up. The
+  assistant understands requests with Gemini (or `"voz_google"`, now explained in the README, or offline with Vosk).
+- `requirements.txt` has minimum versions (flask 2, icalendar 6, recurring-ical-events 3).
+- Small polish of the screen: no half-pixel font sizes (21 sizes instead of 27, none below 11 px), paddings and gaps of 3, 5, 7 and 9 px
+  moved to the 4 px grid, and the switch in Settings animates only the properties that change.
+
+### New
+- **Voice assistant (European Portuguese)**: turn it on in Settings → Assistente (or install it with
+  `python painel.py --voz instalar`, which turns it on). While it's on, the microphone listens for the word **"Painel"**;
+  when it's off, the microphone is off. Say "Painel" and ask; it answers out loud and does what you asked:
+  - the time and date; the weather today, tomorrow, on a given day or this week ("vai chover amanhã?");
+  - your agenda for a day, or the next event (it also opens that day on the screen);
+  - alarms ("acorda-me amanhã às sete e meia", "despertador às 6:45 nos dias úteis"), timers ("temporizador de 10
+    minutos") and reminders ("lembra-me de ligar à mãe às 18h"); listing, turning off and deleting them; stopping or
+    snoozing a ringing alarm;
+  - turning the PC on and telling whether it is on; the score of today's match; your GitHub contributions;
+  - opening GitHub, alarms, the forecast or Settings, and closing them.
+
+  The word "Painel" is recognised offline on the phone (Vosk); it only analyses sound when someone is speaking nearby,
+  to save CPU. The request that follows is recorded and transcribed by Google's Gemini with your own free key
+  (`python painel.py --voz gemini`), so it understands European Portuguese well. You can say it all in one go
+  ("Painel, que horas são?") or wait for the beep. Without a key, requests are understood offline (less accurately).
+  It's handled by the dashboard itself; answers use Android's Portuguese (Portugal) voice. It's a set of commands, not
+  a free chat. While it works, only a small icon shows next to the title on the right (listening, thinking, speaking);
+  the answer is only shown written if the phone can't speak it.
+  If you say "Painel" and wait, it answers "Sim?" so you know you can speak. Only the start of each sentence goes to the
+  offline recogniser and sentences are skipped when it falls behind, so a slow phone never builds up delay. A grey
+  microphone means Chrome is waiting for a tap on the screen before it can listen.
+  Faster answers: the request starts being transcribed as soon as you stop talking (and is dropped if you go on), the
+  connection to Google is opened while you speak, silence is trimmed from the recording and the fastest Gemini model is
+  chosen automatically. `painel.log` shows how long each answer took after you stopped talking.
+  No more beeps: when Chrome can't say "Sim?", only the icon shows. Short noises (clicks, knocks) that the offline
+  recogniser mistook for the name are ignored, and before saying "Sim?" the name is confirmed with Gemini, so a
+  false alarm stays silent.
+  Weather for any place ("vai chover em Braga amanhã?"), and questions the built-in commands don't know go to Gemini,
+  which can search Google when the account allows it (otherwise it answers from what it knows).
+  The assistant's name ("Painel") can be changed in Settings, and so can the voice's speed and pitch (with a button to
+  hear it).
+- **Timers and reminders** ring like alarms, show their name and say it out loud, then disappear from the list.
+- `python painel.py --voz teste "..."` tries a request without speaking.
+- `painel.log` is also written when the dashboard is started by hand in Termux.
+
+### Changed
+- If two alarms are due at the same time, the second one rings after the first is stopped (it used to be lost).
+
 ## 1.2 — 2026-12-19
 
 ### New

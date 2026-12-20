@@ -57,5 +57,10 @@
     "alarme"
   ],
   "lingua": "pt",
-  "protecao_ecra": true
+  "protecao_ecra": true,
+  "voz_falar": true,
+  "voz_nome": "Painel",
+  "voz_velocidade": 100,
+  "voz_tom": 100,
+  "voz_chamar": false
 }
